@@ -1,0 +1,435 @@
+"""PDF-писатель аннотаций: подсветка нарушений и стикер-сводка.
+
+Писатель получает готовый разбор и нарушения (или сам достаёт их из отчёта
+движка), раскладывает находки по группам ядром ``annotation.grouping`` и ставит
+на каждую группу highlight-аннотацию PyMuPDF:
+
+* прямоугольники берутся у ``PdfLocator`` — это может быть один блок, несколько
+  страниц разорванного абзаца или строка оглавления;
+* цвет подсветки зависит от строгости: ``error`` — красный, ``warning`` —
+  оранжевый, ``info`` — жёлтый;
+* текст аннотации собирает ``annotation.text`` (первая находка группы получает
+  полный шаблон, остальные — нумерованные краткие блоки);
+* автор и инициалы берутся из ``AnnotationOptions``.
+
+Находки без адреса (документные проверки и неразрешимые ссылки) не теряются:
+сводка «Замечания без точного места: N из M» ставится одним Text-стикером на
+первой странице. Режим ``SummaryMode.INSERT_BLOCK`` для PDF не вставляет текст
+(это сдвинуло бы страницы) — стикер ставится в любом случае.
+
+Существующие аннотации автора не перезаписываются: в режиме ``skip`` они
+остаются как есть и попадают в предупреждение, в режиме ``replace`` удаляются
+через ``page.delete_annot`` и ставятся заново.
+
+Сохранение — ``doc.save(out, garbage=3, deflate=True)``; исходный файл не
+меняется, текстовый слой и число страниц сохраняются.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import pymupdf
+
+from .grouping import group_violations
+from .models import (
+    EXISTING_COMMENTS_REPLACE,
+    AnnotationGroup,
+    AnnotationOptions,
+    AnnotationResult,
+    REASON_EMPTY_ANCHOR,
+    REASON_UNRESOLVED_ADDRESS,
+    UnplacedFinding,
+    code_of,
+    message_of,
+    page_of,
+    text_value,
+)
+from .pdf_locator import PdfLocator
+from .summary import build_unplaced_summary
+from .text import format_group_comment
+
+__all__ = [
+    "NO_TEXT_LAYER_WARNING",
+    "PdfWriter",
+    "SEVERITY_COLORS",
+    "WRITER",
+    "write",
+]
+
+#: Предупреждение для скана без текстового слоя.
+NO_TEXT_LAYER_WARNING = "нет текстового слоя: аннотации не добавлены"
+#: Предупреждение о режиме вставки блока: в PDF текст не вставляется.
+INSERT_BLOCK_WARNING = (
+    "режим вставки блока недоступен в PDF: сводка добавлена стикером на первой странице"
+)
+#: Предупреждение о цифровой подписи: сохранение копии её аннулирует.
+SIGNED_DOCUMENT_WARNING = (
+    "в документе есть цифровая подпись: сохранение копии может её аннулировать"
+)
+
+#: Цвет подсветки по строгости находки — в долях RGB, как ждёт PyMuPDF.
+SEVERITY_COLORS: Dict[str, Tuple[float, float, float]] = {
+    "error": (1.0, 0.0, 0.0),
+    "warning": (1.0, 0.62, 0.0),
+    "info": (1.0, 0.9, 0.2),
+}
+_DEFAULT_COLOR = SEVERITY_COLORS["warning"]
+_SEVERITY_RANK = {"info": 1, "warning": 2, "error": 3}
+#: Минимум символов текста на странице, чтобы считать её текстовой: одна-две
+#: цифры колонтитула или штампа скана текстового слоя не образуют.
+_MIN_TEXT_CHARS = 10
+#: Отступ стикера от правого верхнего угла первой страницы, пункты.
+_STICKER_MARGIN_PT = 30.0
+
+
+class PdfWriter:
+    """Писатель PDF: ``write(src, out, parsed=..., options=...)``."""
+
+    def write(
+        self,
+        src_path: str,
+        out_path: str,
+        *,
+        parsed: Any = None,
+        options: Optional[AnnotationOptions] = None,
+        violations: Optional[Iterable[Any]] = None,
+    ) -> AnnotationResult:
+        """Аннотирует PDF и возвращает общий для форматов ``AnnotationResult``.
+
+        :param src_path: исходный PDF; не изменяется.
+        :param out_path: путь копии; родительские каталоги создаются.
+        :param parsed: ``ParsedDocument``, отчёт движка (``.violations``) или
+            объект с полями ``document`` и ``violations``.
+        :param options: параметры аннотации; по умолчанию ``AnnotationOptions()``.
+        :param violations: явный список нарушений — для прямых вызовов и тестов.
+        """
+        options = options or AnnotationOptions()
+        source = str(src_path)
+        target = str(out_path)
+        document_model, findings = _resolve_inputs(source, parsed, violations)
+
+        pdf = pymupdf.open(source)
+        try:
+            if not _has_text_layer(pdf):
+                pdf.close()
+                pdf = None
+                _copy_unchanged(source, target)
+                unplaced = [
+                    UnplacedFinding(
+                        code=code_of(violation),
+                        message=message_of(violation),
+                        page=page_of(violation),
+                        reason=REASON_UNRESOLVED_ADDRESS,
+                    )
+                    for violation in findings
+                ]
+                return AnnotationResult(
+                    out_path=target,
+                    comments_added=0,
+                    findings_anchored=0,
+                    findings_unplaced=len(unplaced),
+                    findings_total=len(findings),
+                    unplaced=unplaced,
+                    warnings=[NO_TEXT_LAYER_WARNING],
+                )
+
+            warnings: List[str] = []
+            if _signed(pdf):
+                warnings.append(SIGNED_DOCUMENT_WARNING)
+
+            existing = _existing_author_annots(pdf, options.author)
+            if existing:
+                if options.existing_comments == EXISTING_COMMENTS_REPLACE:
+                    _delete_annots(existing)
+                else:
+                    warnings.append(
+                        f"в документе уже есть {len(existing)} аннотаций автора "
+                        f"«{options.author}»: режим skip — они не изменены"
+                    )
+
+            locator = PdfLocator(document_model, pdf)
+            grouping = group_violations(findings, locator.resolver(), options)
+
+            groups: List[AnnotationGroup] = []
+            unplaced: List[UnplacedFinding] = list(grouping.unplaced)
+            comments_added = 0
+            for group in grouping.groups:
+                per_page = _group_rects(locator, group)
+                if not per_page:
+                    unplaced.extend(
+                        UnplacedFinding(
+                            code=code_of(finding),
+                            message=message_of(finding),
+                            page=page_of(finding),
+                            reason=REASON_EMPTY_ANCHOR,
+                        )
+                        for finding in group.findings
+                    )
+                    continue
+                content = format_group_comment(group, options)
+                color = SEVERITY_COLORS.get(_group_severity(group), _DEFAULT_COLOR)
+                for page_index in sorted(per_page):
+                    page = pdf[page_index]
+                    annot = page.add_highlight_annot(per_page[page_index])
+                    if annot is None:
+                        continue
+                    annot.set_info(
+                        title=options.author,
+                        subject=options.initials,
+                        content=content,
+                    )
+                    annot.set_colors(stroke=color)
+                    annot.update()
+                    comments_added += 1
+                groups.append(group)
+
+            payload = build_unplaced_summary(unplaced, grouping.findings_total, options)
+            if payload.has_unplaced:
+                page = pdf[0]
+                point = pymupdf.Point(
+                    page.rect.x1 - _STICKER_MARGIN_PT,
+                    page.rect.y0 + _STICKER_MARGIN_PT,
+                )
+                sticker = page.add_text_annot(point, payload.text, icon="Note")
+                if sticker is not None:
+                    sticker.set_info(
+                        title=options.author,
+                        subject=options.initials,
+                        content=payload.text,
+                    )
+                    sticker.update()
+                    comments_added += 1
+                if text_value(options.summary_mode) == "insert_block":
+                    warnings.append(INSERT_BLOCK_WARNING)
+
+            findings_anchored = sum(len(group.findings) for group in groups)
+            result = AnnotationResult(
+                out_path=target,
+                comments_added=comments_added,
+                findings_anchored=findings_anchored,
+                findings_unplaced=len(unplaced),
+                findings_total=grouping.findings_total,
+                groups=groups,
+                unplaced=unplaced,
+                warnings=warnings,
+            )
+            _save(pdf, source, target)
+            return result
+        finally:
+            if pdf is not None:
+                pdf.close()
+
+
+#: Готовый писатель для фасада ``annotation.annotate_pdf``.
+WRITER = PdfWriter()
+
+
+def write(
+    src_path: str,
+    out_path: str,
+    *,
+    parsed: Any = None,
+    options: Optional[AnnotationOptions] = None,
+    violations: Optional[Iterable[Any]] = None,
+) -> AnnotationResult:
+    """Функциональная обёртка над ``WRITER.write`` — для прямых вызовов."""
+    return WRITER.write(
+        src_path, out_path, parsed=parsed, options=options, violations=violations
+    )
+
+
+# ----------------------------------------------------------------------
+# Входные данные: разбор и нарушения
+# ----------------------------------------------------------------------
+def _resolve_inputs(
+    src_path: str, parsed: Any, violations: Optional[Iterable[Any]]
+) -> Tuple[Any, List[Any]]:
+    """Достаёт разбор документа и список нарушений из того, что дал вызывающий.
+
+    Порядок: явные ``violations`` → ``parsed.violations`` → прогон движка по
+    разбору. Разбор берётся из ``parsed.document`` (отчёт), из самого ``parsed``
+    (``ParsedDocument``) либо собирается из ``src_path``, если его нет.
+    """
+    document = _document_of(parsed)
+    findings: Optional[List[Any]] = None
+    if violations is not None:
+        findings = list(violations)
+    elif parsed is not None and not _is_document(parsed):
+        candidate = getattr(parsed, "violations", None)
+        if candidate is not None:
+            findings = list(candidate)
+
+    if not _is_document(document):
+        document = _parse_pdf_document(src_path)
+
+    if findings is None:
+        findings = _run_default_engine(document)
+    return document, findings
+
+
+def _document_of(parsed: Any) -> Any:
+    """Разбор внутри переданного объекта: ``parsed.document`` или сам объект."""
+    if parsed is None:
+        return None
+    document = getattr(parsed, "document", None)
+    if _is_document(document):
+        return document
+    if _is_document(parsed):
+        return parsed
+    return document
+
+
+def _is_document(candidate: Any) -> bool:
+    """Похож ли объект на ``ParsedDocument``: у него есть непустой ``blocks``."""
+    return candidate is not None and getattr(candidate, "blocks", None) is not None
+
+
+def _parse_pdf_document(src_path: str) -> Any:
+    """Разбирает PDF тем же конвейером, что и приложение (``pdf_only``)."""
+    from services.document_parsing import parse_document
+
+    return parse_document(Path(src_path), mode="pdf_only")
+
+
+def _run_default_engine(document: Any) -> List[Any]:
+    """Прогон движка по базовому ruleset — когда нарушений не передали."""
+    from rule_engine import DEFAULT_RULESET_PATH, RuleEngine, load_ruleset
+
+    report = RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
+    return list(getattr(report, "violations", None) or [])
+
+
+# ----------------------------------------------------------------------
+# Геометрия групп и цвета
+# ----------------------------------------------------------------------
+def _group_rects(
+    locator: PdfLocator, group: AnnotationGroup
+) -> Dict[int, List[pymupdf.Rect]]:
+    """Прямоугольники группы по страницам, без повторов."""
+    per_page: Dict[int, List[pymupdf.Rect]] = {}
+    for block_id in _unique(group.block_ids):
+        for page_index, rect in locator.rects_for(block_id):
+            rects = per_page.setdefault(page_index, [])
+            if not any(_same_rect(existing, rect) for existing in rects):
+                rects.append(rect)
+    return {page: rects for page, rects in per_page.items() if rects}
+
+
+def _unique(values: Iterable[Any]) -> List[Any]:
+    """Уникальные значения с сохранением порядка появления."""
+    result: List[Any] = []
+    for value in values:
+        if value and value not in result:
+            result.append(value)
+    return result
+
+
+def _same_rect(left: pymupdf.Rect, right: pymupdf.Rect) -> bool:
+    """Прямоугольники совпадают с точностью до половины пункта."""
+    return (
+        abs(left.x0 - right.x0) < 0.5
+        and abs(left.y0 - right.y0) < 0.5
+        and abs(left.x1 - right.x1) < 0.5
+        and abs(left.y1 - right.y1) < 0.5
+    )
+
+
+def _group_severity(group: AnnotationGroup) -> str:
+    """Строгость группы — самая тяжёлая строгость её находок."""
+    worst = "info"
+    for finding in group.findings:
+        severity = text_value(getattr(finding, "severity", "")).strip().lower()
+        if _SEVERITY_RANK.get(severity, 0) > _SEVERITY_RANK.get(worst, 0):
+            worst = severity
+    return worst
+
+
+# ----------------------------------------------------------------------
+# Аннотации: поиск, удаление, сохранение
+# ----------------------------------------------------------------------
+def _existing_author_annots(pdf: Any, author: str) -> List[Tuple[int, Any, Any]]:
+    """Аннотации документа с указанным автором: ``(страница, page, аннотация)``.
+
+    Объект страницы возвращается вместе с аннотацией: PyMuPDF привязывает
+    аннотацию к странице, и без живой ссылки на неё ``delete_annot`` падает
+    с «Annot is not bound to a page».
+    """
+    expected = text_value(author).strip()
+    if not expected:
+        return []
+    found: List[Tuple[int, Any, Any]] = []
+    for page_index in range(pdf.page_count):
+        page = pdf[page_index]
+        for annot in page.annots() or []:
+            info = annot.info or {}
+            if text_value(info.get("title", "")).strip() == expected:
+                found.append((page_index, page, annot))
+    return found
+
+
+def _delete_annots(annots: Sequence[Tuple[int, Any, Any]]) -> None:
+    """Удаляет аннотации через ``page.delete_annot`` вместе с их страницами."""
+    for _page_index, page, annot in annots:
+        page.delete_annot(annot)
+
+
+def _has_text_layer(pdf: Any) -> bool:
+    """True, если текстовый слой есть хотя бы на половине страниц.
+
+    Скан с проштампованными номерами страниц не считается текстовым: одна-две
+    цифры на страницу не дают текстового слоя, по которому можно ставить
+    осмысленную подсветку.
+    """
+    pages = int(pdf.page_count)
+    if pages <= 0:
+        return False
+    with_text = 0
+    for page_index in range(pages):
+        if len(pdf[page_index].get_text("text").strip()) >= _MIN_TEXT_CHARS:
+            with_text += 1
+    return with_text * 2 >= pages
+
+
+def _signed(pdf: Any) -> bool:
+    """True, если в документе есть подписанные поля подписи."""
+    try:
+        flags = pdf.get_sigflags()
+    except Exception:  # pragma: no cover - старые версии PyMuPDF
+        return False
+    return bool(flags and flags > 0)
+
+
+def _save(pdf: Any, src_path: str, out_path: str) -> None:
+    """Сохраняет копию с очисткой и сжатием; исходный файл не трогает."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if _same_path(Path(src_path), target):
+        temporary = target.with_name(f"{target.name}.tmp")
+        pdf.save(str(temporary), garbage=3, deflate=True)
+        os.replace(temporary, target)
+        return
+    pdf.save(str(target), garbage=3, deflate=True)
+
+
+def _copy_unchanged(src_path: str, out_path: str) -> None:
+    """Копирует файл как есть (скан без текстового слоя)."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if _same_path(Path(src_path), target):
+        return
+    shutil.copyfile(src_path, target)
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    """Один и тот же путь (без учёта регистра на Windows)."""
+    if os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(
+        os.path.abspath(str(right))
+    ):
+        return True
+    try:
+        return left.exists() and right.exists() and left.samefile(right)
+    except OSError:  # pragma: no cover - защита от странных ФС
+        return False
