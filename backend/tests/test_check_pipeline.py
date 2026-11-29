@@ -12,7 +12,7 @@ import json
 import os
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -24,10 +24,11 @@ from sqlalchemy.exc import ProgrammingError
 
 import services.check_pipeline as check_pipeline
 from annotation.models import AnnotationError
+from app import queue
 from app.database import create_database_engine, create_session_factory
 from app.migrations import apply_migrations
 from app.models import Finding, UploadedCheck
-from services.check_pipeline import CheckPipelineError, run_check
+from services.check_pipeline import CheckPipelineError, OwnershipLostError, run_check
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
@@ -164,6 +165,7 @@ def _check_state(session_factory, check_id: str) -> SimpleNamespace:
         return SimpleNamespace(
             status=check.status,
             stage=check.stage,
+            attempts=check.attempts,
             parse_mode=check.parse_mode,
             ruleset_id=check.ruleset_id,
             finished_at=check.finished_at,
@@ -328,6 +330,133 @@ def test_rerun_does_not_duplicate_findings(pipeline_db, tmp_path: Path) -> None:
         expected_total=EXPECTED_BASE["doc3"],
         parse_mode="docx_only",
     )
+
+
+def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> None:
+    """Зависшую задачу перехватывает второй исполнитель, первый получает отказ."""
+    _engine, session_factory = pipeline_db
+    source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
+    if not source.is_file():
+        pytest.skip(f"нет файла ВКР backend/manual_test/{source.name}")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    with session_factory.begin() as session:
+        first = queue.claim_next(session)
+    assert first is not None and first.attempts == 1
+
+    with session_factory.begin() as session:
+        check = session.get(UploadedCheck, check_id)
+        assert check is not None
+        check.started_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+    with session_factory.begin() as session:
+        recovery = queue.requeue_stale(session, timedelta(minutes=10))
+    assert recovery.requeued == (check_id,)
+
+    # Снимаем паузу повтора, чтобы второй захват состоялся сразу.
+    with session_factory.begin() as session:
+        check = session.get(UploadedCheck, check_id)
+        assert check is not None
+        check.next_attempt_at = datetime.now(timezone.utc)
+    with session_factory.begin() as session:
+        second = queue.claim_next(session)
+    assert second is not None and second.attempts == 2
+
+    winner = run_check(
+        check_id,
+        session_factory,
+        storage_dir,
+        expected_attempt=second.attempts,
+    )
+    assert winner.status == "completed"
+
+    results_dir = _results_dir(storage_dir, check_id)
+    artifacts_before = {
+        path.name: path.read_bytes() for path in results_dir.iterdir() if path.is_file()
+    }
+    findings_before = _findings(session_factory, check_id)
+    assert len(findings_before) == EXPECTED_BASE["doc3"]
+
+    with pytest.raises(OwnershipLostError):
+        run_check(
+            check_id,
+            session_factory,
+            storage_dir,
+            expected_attempt=first.attempts,
+        )
+
+    state = _check_state(session_factory, check_id)
+    assert state.status == "completed"
+    assert state.total_findings == EXPECTED_BASE["doc3"]
+    assert state.report_path == winner.report_path
+    findings_after = _findings(session_factory, check_id)
+    assert [row.position for row in findings_after] == [
+        row.position for row in findings_before
+    ]
+    assert {
+        path.name: path.read_bytes() for path in results_dir.iterdir() if path.is_file()
+    } == artifacts_before
+    staging = [
+        item
+        for item in (storage_dir / "results").iterdir()
+        if item.name.startswith(".tmp-")
+    ]
+    assert staging == []
+
+
+def test_ownership_lost_before_publication_keeps_target(
+    pipeline_db, tmp_path: Path, monkeypatch
+) -> None:
+    """Потеря владения перед публикацией удаляет только временный каталог."""
+    _engine, session_factory = pipeline_db
+    source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
+    if not source.is_file():
+        pytest.skip(f"нет файла ВКР backend/manual_test/{source.name}")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    with session_factory.begin() as session:
+        claimed = queue.claim_next(session)
+    assert claimed is not None and claimed.attempts == 1
+
+    final_dir = _results_dir(storage_dir, check_id)
+    final_dir.mkdir(parents=True)
+    sentinel = final_dir / "report.json"
+    sentinel.write_bytes(b"winner-artifact")
+
+    real_annotate = check_pipeline.annotate_document
+
+    def stealing_annotate(*args, **kwargs):
+        result = real_annotate(*args, **kwargs)
+        # Пока старый исполнитель пишет артефакты, задачу уже перехватили.
+        with session_factory.begin() as session:
+            check = session.get(UploadedCheck, check_id)
+            assert check is not None
+            check.attempts = (check.attempts or 0) + 1
+        return result
+
+    monkeypatch.setattr(check_pipeline, "annotate_document", stealing_annotate)
+
+    with pytest.raises(OwnershipLostError):
+        run_check(
+            check_id,
+            session_factory,
+            storage_dir,
+            expected_attempt=claimed.attempts,
+        )
+
+    assert sentinel.read_bytes() == b"winner-artifact"
+    assert sorted(path.name for path in final_dir.iterdir()) == ["report.json"]
+    assert _findings(session_factory, check_id) == []
+    state = _check_state(session_factory, check_id)
+    assert state.status == "processing"
+    assert state.attempts == claimed.attempts + 1
+    staging = [
+        item
+        for item in (storage_dir / "results").iterdir()
+        if item.name.startswith(".tmp-")
+    ]
+    assert staging == []
 
 
 @pytest.mark.parametrize(

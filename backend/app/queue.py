@@ -38,6 +38,17 @@ STATUS_FAILED = "failed"
 TERMINAL_STATUSES = frozenset({STATUS_COMPLETED, STATUS_FAILED})
 
 
+class OwnershipLostError(RuntimeError):
+    """Исполнитель потерял право писать результат проверки.
+
+    Номер попытки из ``claim_next`` — это fencing-токен: пока строка остаётся
+    в ``processing`` с тем же ``attempts``, исполнитель владеет задачей.
+    Возврат зависшей задачи в очередь или повторный захват меняют ``attempts``,
+    после чего старый исполнитель обязан прекратить работу и не трогать
+    находки и артефакты нового владельца.
+    """
+
+
 @dataclass(frozen=True)
 class ClaimedCheck:
     """Задача, выданная воркеру одним захватом очереди."""
@@ -137,6 +148,7 @@ def mark_completed(
     session: Session,
     check_id: str,
     *,
+    expected_attempt: int | None = None,
     total_findings: int | None = None,
     error_count: int | None = None,
     warning_count: int | None = None,
@@ -148,6 +160,12 @@ def mark_completed(
     ruleset_id: str | None = None,
 ) -> bool:
     """Переводит проверку в ``completed`` и записывает итог пайплайна.
+
+    ``expected_attempt`` — fencing-токен, полученный из ``claim_next``: при
+    заданном значении строка обновляется только если она всё ещё
+    ``processing`` с этим номером попытки. Иначе возвращается ``False``, и
+    вызывающий код не должен считать проверку завершённой. ``None`` сохраняет
+    поведение для ручных запусков без очереди.
 
     Переданные счётчики и пути сохраняются; ``None`` означает «не трогать»
     и оставляет значение, записанное пайплайном или умолчанием БД.
@@ -174,20 +192,37 @@ def mark_completed(
     values.update(
         {name: value for name, value in optional_fields.items() if value is not None}
     )
-    result = session.execute(
-        update(UploadedCheck)
-        .where(UploadedCheck.id == check_id)
-        .values(**values)
-    )
+    statement = update(UploadedCheck).where(UploadedCheck.id == check_id)
+    if expected_attempt is not None:
+        statement = statement.where(
+            UploadedCheck.status == STATUS_PROCESSING,
+            UploadedCheck.attempts == expected_attempt,
+        )
+    result = session.execute(statement.values(**values))
     return result.rowcount > 0
 
 
-def mark_failed(session: Session, check_id: str, code: str, message: str) -> bool:
-    """Переводит проверку в терминальный ``failed`` с кодом и текстом ошибки."""
+def mark_failed(
+    session: Session,
+    check_id: str,
+    code: str,
+    message: str,
+    *,
+    expected_attempt: int | None = None,
+) -> bool:
+    """Переводит проверку в терминальный ``failed`` с кодом и текстом ошибки.
+
+    ``expected_attempt`` работает так же, как в ``mark_completed``: при
+    заданном токене обновляется только своя попытка в ``processing``.
+    """
+    statement = update(UploadedCheck).where(UploadedCheck.id == check_id)
+    if expected_attempt is not None:
+        statement = statement.where(
+            UploadedCheck.status == STATUS_PROCESSING,
+            UploadedCheck.attempts == expected_attempt,
+        )
     result = session.execute(
-        update(UploadedCheck)
-        .where(UploadedCheck.id == check_id)
-        .values(
+        statement.values(
             status=STATUS_FAILED,
             stage=None,
             finished_at=func.now(),

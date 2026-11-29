@@ -9,10 +9,12 @@
 
 Идемпотентность: повторный запуск той же проверки удаляет прежние строки
 находок и заменяет каталог результатов целиком, поэтому дублей не остаётся.
-Артефакты сначала пишутся во временный каталог рядом с итоговым и
-переименовываются только после успешной аннотации; при любой ошибке временный
-каталог и старые результаты удаляются, а проверка получает ``failed`` с
-классифицированным ``error_code``.
+Артефакты сначала пишутся во временный каталог ``results/.tmp-<uuid>`` и
+переносятся в ``results/<check_id>`` только под блокировкой строки и после
+проверки fencing-токена ``expected_attempt``; проигравший исполнитель удаляет
+только свой временный каталог и не трогает находки и артефакты победителя.
+При ошибке владельца временный каталог и старые результаты удаляются, а
+проверка получает ``failed`` с классифицированным ``error_code``.
 """
 from __future__ import annotations
 
@@ -26,9 +28,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 from uuid import uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from app import queue
 from app.models import Finding, UploadedCheck
 from parser.core.schema import ParsedDocument
 from rule_engine import RuleEngine
@@ -42,9 +45,12 @@ from violation_reports import ViolationReport, build_violation_report
 __all__ = [
     "CheckPipelineError",
     "CheckResult",
+    "OwnershipLostError",
     "PIPELINE_STAGES",
     "run_check",
 ]
+
+OwnershipLostError = queue.OwnershipLostError
 
 logger = logging.getLogger(__name__)
 
@@ -105,14 +111,28 @@ def _utcnow() -> datetime:
 
 
 def _remove_results(
-    final_dir: Optional[Path],
     staging_dir: Optional[Path] = None,
+    final_dir: Optional[Path] = None,
 ) -> None:
-    """Убирает недописанные артефакты и старые результаты проверки."""
+    """Убирает недописанные артефакты и, при явном запросе, старые результаты."""
     if staging_dir is not None:
         shutil.rmtree(staging_dir, ignore_errors=True)
     if final_dir is not None:
         shutil.rmtree(final_dir, ignore_errors=True)
+
+
+def _ownership_error(
+    check_id: str,
+    expected_attempt: int,
+    *,
+    status: str,
+    attempts: int,
+) -> OwnershipLostError:
+    """Собирает отказ по владению с понятным для лога текстом."""
+    return OwnershipLostError(
+        f"владение проверкой {check_id} потеряно: ожидалась попытка "
+        f"{expected_attempt}, сейчас attempts={attempts}, status={status}"
+    )
 
 
 def _describe_exception(exc: BaseException, source: Path) -> str:
@@ -145,40 +165,99 @@ def _resolve_ruleset(
     return resolve_ruleset_for_check(ruleset, row.ruleset_id)
 
 
-def _set_stage(session_factory: _SESSION_FACTORY, check_id: str, stage: str) -> None:
+def _set_stage(
+    session_factory: _SESSION_FACTORY,
+    check_id: str,
+    stage: str,
+    expected_attempt: Optional[int],
+) -> None:
     with session_factory.begin() as session:
+        statement = update(UploadedCheck).where(UploadedCheck.id == check_id)
+        if expected_attempt is not None:
+            statement = statement.where(
+                UploadedCheck.status == queue.STATUS_PROCESSING,
+                UploadedCheck.attempts == expected_attempt,
+            )
+        result = session.execute(statement.values(stage=stage))
+        if result.rowcount:
+            return
+        if expected_attempt is None:
+            raise CheckPipelineError(f"проверка {check_id} исчезла из очереди")
         check = session.get(UploadedCheck, check_id)
         if check is None:
             raise CheckPipelineError(f"проверка {check_id} исчезла из очереди")
-        check.stage = stage
+        raise _ownership_error(
+            check_id,
+            expected_attempt,
+            status=check.status,
+            attempts=check.attempts or 0,
+        )
 
 
-def _enter_stage(session_factory: _SESSION_FACTORY, check_id: str, stage: str) -> None:
+def _enter_stage(
+    session_factory: _SESSION_FACTORY,
+    check_id: str,
+    stage: str,
+    expected_attempt: Optional[int],
+    staging_dir: Optional[Path],
+) -> None:
+    """Пишет стадию, но только пока исполнитель владеет задачей.
+
+    При потере владения незавершённый временный каталог удаляется: итоговый
+    каталог и ``finding`` нового владельца остаются нетронутыми.
+    """
     try:
-        _set_stage(session_factory, check_id, stage)
+        _set_stage(session_factory, check_id, stage, expected_attempt)
+    except OwnershipLostError:
+        _remove_results(staging_dir=staging_dir)
+        raise
     except CheckPipelineError:
+        _remove_results(staging_dir=staging_dir)
         raise
     except Exception as exc:  # pragma: no cover - защита от сбоя БД
+        _remove_results(staging_dir=staging_dir)
         raise CheckPipelineError(f"не удалось обновить стадию проверки: {exc}") from exc
 
 
-def _mark_failed(
+def _fail(
     session_factory: _SESSION_FACTORY,
     check_id: str,
     *,
+    expected_attempt: Optional[int],
     code: str,
     message: str,
     stage: Optional[str],
     parse_mode: Optional[str],
     ruleset_id: Optional[str],
-) -> None:
-    """Фиксирует failed и вычищает прежние находки/артефакты одной транзакцией."""
+    final_dir: Optional[Path],
+    staging_dir: Optional[Path],
+    started_monotonic: float,
+    ruleset_version: str = "",
+) -> CheckResult:
+    """Фиксирует failed, но только пока исполнитель владеет задачей.
+
+    Временный каталог удаляется всегда. Итоговый каталог и строки ``finding``
+    удаляются только после fencing-проверки под блокировкой строки, поэтому
+    проигравший не может испортить результат победителя.
+    """
+    _remove_results(staging_dir=staging_dir)
     with session_factory.begin() as session:
         check = session.scalar(
             select(UploadedCheck).where(UploadedCheck.id == check_id).with_for_update()
         )
         if check is None:
-            return
+            raise CheckPipelineError(f"проверка {check_id} исчезла из очереди")
+        if expected_attempt is not None and (
+            check.status != queue.STATUS_PROCESSING
+            or (check.attempts or 0) != expected_attempt
+        ):
+            raise _ownership_error(
+                check_id,
+                expected_attempt,
+                status=check.status,
+                attempts=check.attempts or 0,
+            )
+        _remove_results(final_dir=final_dir)
         session.execute(delete(Finding).where(Finding.check_id == check_id))
         check.status = "failed"
         check.finished_at = _utcnow()
@@ -196,32 +275,6 @@ def _mark_failed(
             check.parse_mode = parse_mode
         if ruleset_id is not None:
             check.ruleset_id = ruleset_id
-
-
-def _fail(
-    session_factory: _SESSION_FACTORY,
-    check_id: str,
-    *,
-    code: str,
-    message: str,
-    stage: Optional[str],
-    parse_mode: Optional[str],
-    ruleset_id: Optional[str],
-    final_dir: Optional[Path],
-    staging_dir: Optional[Path],
-    started_monotonic: float,
-    ruleset_version: str = "",
-) -> CheckResult:
-    _remove_results(final_dir, staging_dir)
-    _mark_failed(
-        session_factory,
-        check_id,
-        code=code,
-        message=message,
-        stage=stage,
-        parse_mode=parse_mode,
-        ruleset_id=ruleset_id,
-    )
     duration = time.monotonic() - started_monotonic
     logger.warning("Проверка %s завершилась ошибкой %s: %s", check_id, code, message)
     return CheckResult(
@@ -348,6 +401,7 @@ def run_check(
     storage_dir: str | Path,
     *,
     ruleset: Optional[RulesetSpec] = None,
+    expected_attempt: Optional[int] = None,
 ) -> CheckResult:
     """Выполняет проверку ``check_id`` и фиксирует результат в БД.
 
@@ -357,8 +411,14 @@ def run_check(
         ``<storage_dir>/results/<check_id>/``.
     :param ruleset: явный набор правил; важнее ``upload_check.ruleset_id``.
         Без обоих используется базовый набор.
+    :param expected_attempt: fencing-токен из ``queue.claim_next``. Если задан,
+        стадии и терминальный статус пишутся только пока строка остаётся
+        ``processing`` с этим номером попытки; иначе поднимается
+        ``OwnershipLostError``, а чужие находки и артефакты не трогаются.
+        ``None`` оставлен для ручных запусков вне очереди.
     :return: ``CheckResult`` со статусом, счётчиками и путями к артефактам.
     :raises CheckPipelineError: проверки нет в очереди или сломана БД.
+    :raises OwnershipLostError: задачу уже перехватил другой исполнитель.
     """
     started_at = _utcnow()
     started_monotonic = time.monotonic()
@@ -382,6 +442,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="unsupported_format",
             message=message,
             stage=None,
@@ -397,6 +458,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="parse_error",
             message=f"Файл проверки не найден: {source.name}.",
             stage="parse",
@@ -415,6 +477,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="parse_error",
             message=f"Файл проверки пуст: {source.name}.",
             stage="parse",
@@ -431,6 +494,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="ruleset_error",
             message=f"Не удалось загрузить набор правил: {_describe_exception(exc, source)}",
             stage="rules",
@@ -444,12 +508,13 @@ def run_check(
     results_root = final_dir.parent
     try:
         results_root.mkdir(parents=True, exist_ok=True)
-        staging_dir = results_root / f".{check_id}.staging-{uuid4().hex[:8]}"
+        staging_dir = results_root / f".tmp-{uuid4().hex}"
         staging_dir.mkdir(parents=True, exist_ok=False)
     except OSError as exc:
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="storage_error",
             message=f"Не удалось подготовить каталог результатов: {exc}",
             stage=None,
@@ -463,7 +528,9 @@ def run_check(
 
     durations: dict[str, float] = {}
 
-    _enter_stage(session_factory, check_id, "parse")
+    _enter_stage(
+        session_factory, check_id, "parse", expected_attempt, staging_dir
+    )
     stage_started = time.monotonic()
     try:
         document = parse_document(source, mode=active_parse_mode)
@@ -471,6 +538,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="parse_error",
             message=f"Не удалось разобрать документ: {_describe_exception(exc, source)}",
             stage="parse",
@@ -483,7 +551,9 @@ def run_check(
         )
     durations["parse"] = time.monotonic() - stage_started
 
-    _enter_stage(session_factory, check_id, "rules")
+    _enter_stage(
+        session_factory, check_id, "rules", expected_attempt, staging_dir
+    )
     stage_started = time.monotonic()
     try:
         rule_report: RuleCheckReport = RuleEngine(active_ruleset).check(document)
@@ -491,6 +561,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="ruleset_error",
             message=f"Ошибка движка правил: {_describe_exception(exc, source)}",
             stage="rules",
@@ -503,7 +574,9 @@ def run_check(
         )
     durations["rules"] = time.monotonic() - stage_started
 
-    _enter_stage(session_factory, check_id, "report")
+    _enter_stage(
+        session_factory, check_id, "report", expected_attempt, staging_dir
+    )
     stage_started = time.monotonic()
     try:
         report: ViolationReport = build_violation_report(document, rule_report)
@@ -511,6 +584,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="report_error",
             message=f"Не удалось собрать отчёт: {_describe_exception(exc, source)}",
             stage="report",
@@ -523,7 +597,9 @@ def run_check(
         )
     durations["report"] = time.monotonic() - stage_started
 
-    _enter_stage(session_factory, check_id, "annotation")
+    _enter_stage(
+        session_factory, check_id, "annotation", expected_attempt, staging_dir
+    )
     stage_started = time.monotonic()
     annotated_name = f"annotated{suffix}"
     try:
@@ -539,6 +615,7 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="annotation_error",
             message=f"Не удалось аннотировать документ: {_describe_exception(exc, source)}",
             stage="annotation",
@@ -589,27 +666,9 @@ def run_check(
         return _fail(
             session_factory,
             check_id,
+            expected_attempt=expected_attempt,
             code="storage_error",
             message=f"Не удалось записать артефакты: {exc}",
-            stage="annotation",
-            parse_mode=active_parse_mode,
-            ruleset_id=active_ruleset.ruleset_id,
-            final_dir=final_dir,
-            staging_dir=staging_dir,
-            started_monotonic=started_monotonic,
-            ruleset_version=active_ruleset.ruleset_version,
-        )
-
-    try:
-        if final_dir.exists():
-            shutil.rmtree(final_dir)
-        staging_dir.replace(final_dir)
-    except OSError as exc:
-        return _fail(
-            session_factory,
-            check_id,
-            code="storage_error",
-            message=f"Не удалось заменить каталог результатов: {exc}",
             stage="annotation",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -624,6 +683,7 @@ def run_check(
     finding_rows = _finding_rows(check_id, rule_report.violations, document)
     duration = time.monotonic() - started_monotonic
 
+    publication_error: Optional[OSError] = None
     try:
         with session_factory.begin() as session:
             check = session.scalar(
@@ -633,26 +693,85 @@ def run_check(
             )
             if check is None:
                 raise CheckPipelineError(f"проверка {check_id} исчезла из очереди")
-            session.execute(delete(Finding).where(Finding.check_id == check_id))
-            if finding_rows:
-                session.add_all(finding_rows)
-            check.status = "completed"
-            check.finished_at = finished_at
-            check.stage = None
-            check.error_code = None
-            check.error_message = None
-            check.parse_mode = active_parse_mode
-            check.ruleset_id = active_ruleset.ruleset_id
-            check.report_path = report_path
-            check.annotated_path = annotated_path
-            check.total_findings = total
-            check.error_count = error_count
-            check.warning_count = warning_count
-            check.advice_count = advice_count
-            check.unchecked_count = unchecked_count
-    except Exception:
-        _remove_results(final_dir)
+            if expected_attempt is not None and (
+                check.status != queue.STATUS_PROCESSING
+                or (check.attempts or 0) != expected_attempt
+            ):
+                raise _ownership_error(
+                    check_id,
+                    expected_attempt,
+                    status=check.status,
+                    attempts=check.attempts or 0,
+                )
+
+            # Публикация артефактов и терминальный статус выполняются под
+            # блокировкой строки: requeue_stale и повторный claim не могут
+            # вклиниться между проверкой владения и переносом каталога.
+            try:
+                if final_dir.exists():
+                    shutil.rmtree(final_dir)
+                staging_dir.replace(final_dir)
+            except OSError as exc:
+                publication_error = exc
+                _remove_results(final_dir=final_dir, staging_dir=staging_dir)
+                session.execute(delete(Finding).where(Finding.check_id == check_id))
+                check.status = "failed"
+                check.finished_at = finished_at
+                check.stage = "annotation"
+                check.error_code = "storage_error"
+                check.error_message = f"Не удалось заменить каталог результатов: {exc}"
+                check.total_findings = 0
+                check.error_count = 0
+                check.warning_count = 0
+                check.advice_count = 0
+                check.unchecked_count = 0
+                check.report_path = None
+                check.annotated_path = None
+                check.parse_mode = active_parse_mode
+                check.ruleset_id = active_ruleset.ruleset_id
+            else:
+                session.execute(delete(Finding).where(Finding.check_id == check_id))
+                if finding_rows:
+                    session.add_all(finding_rows)
+                check.status = "completed"
+                check.finished_at = finished_at
+                check.stage = None
+                check.error_code = None
+                check.error_message = None
+                check.parse_mode = active_parse_mode
+                check.ruleset_id = active_ruleset.ruleset_id
+                check.report_path = report_path
+                check.annotated_path = annotated_path
+                check.total_findings = total
+                check.error_count = error_count
+                check.warning_count = warning_count
+                check.advice_count = advice_count
+                check.unchecked_count = unchecked_count
+    except OwnershipLostError:
+        _remove_results(staging_dir=staging_dir)
         raise
+    except Exception:
+        _remove_results(final_dir=final_dir, staging_dir=staging_dir)
+        raise
+
+    if publication_error is not None:
+        logger.warning(
+            "Проверка %s завершилась ошибкой storage_error: %s",
+            check_id,
+            publication_error,
+        )
+        return CheckResult(
+            check_id=check_id,
+            status="failed",
+            parse_mode=active_parse_mode,
+            ruleset_id=active_ruleset.ruleset_id,
+            ruleset_version=active_ruleset.ruleset_version,
+            error_code="storage_error",
+            error_message=(
+                f"Не удалось заменить каталог результатов: {publication_error}"
+            ),
+            duration_seconds=duration,
+        )
 
     logger.info(
         "Проверка %s завершена: %s находок (%s/%s/%s), аннотация %s/%s, потерь %s",

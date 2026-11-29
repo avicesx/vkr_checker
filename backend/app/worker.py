@@ -54,20 +54,29 @@ COMPLETION_FIELDS = (
     "ruleset_id",
 )
 
-Runner = Callable[[str], Any]
+Runner = Callable[..., Any]
 
 
 def default_runner(
-    check_id: str, session_factory: sessionmaker, storage_dir: str | Path
+    check_id: str,
+    session_factory: sessionmaker,
+    storage_dir: str | Path,
+    expected_attempt: int | None = None,
 ) -> Any:
     """Вызывает пайплайн проверки, импортируя его только в момент запуска.
 
-    Пайплайн получает ту же фабрику сессий и корень хранилища, что и воркер:
-    он сам пишет стадию, находки и терминальный статус проверки.
+    Пайплайн получает ту же фабрику сессий, корень хранилища и fencing-токен,
+    что и воркер: он сам пишет стадию, находки и терминальный статус проверки,
+    но только пока задача остаётся за этой попыткой.
     """
     from services.check_pipeline import run_check
 
-    return run_check(check_id, session_factory, storage_dir)
+    return run_check(
+        check_id,
+        session_factory,
+        storage_dir,
+        expected_attempt=expected_attempt,
+    )
 
 
 def completion_fields(result: Any) -> dict[str, Any]:
@@ -168,11 +177,16 @@ class CheckWorker:
                     "Для пайплайна по умолчанию задайте storage_dir "
                     "(UPLOAD_STORAGE_DIR)"
                 )
-            self.runner: Runner = lambda check_id: default_runner(
-                check_id, self.session_factory, self.storage_dir
+            self.runner: Runner = lambda check_id, attempts: default_runner(
+                check_id,
+                self.session_factory,
+                self.storage_dir,
+                expected_attempt=attempts,
             )
         else:
-            self.runner = runner
+            # Внешний runner в тестах остаётся функцией одного аргумента:
+            # воркер сам передаёт fencing-токен в стандартный пайплайн.
+            self.runner = lambda check_id, _attempts: runner(check_id)
         self.poll_interval = float(poll_interval)
         self.processing_timeout = float(processing_timeout)
         self.check_timeout = float(check_timeout)
@@ -269,7 +283,14 @@ class CheckWorker:
             item.attempts,
         )
         try:
-            result = self.runner(item.id)
+            result = self.runner(item.id, item.attempts)
+        except queue.OwnershipLostError:
+            LOGGER.info(
+                "check ownership lost check_id=%s attempt=%s stage=processing",
+                item.id,
+                item.attempts,
+            )
+            return
         except Exception as exc:  # noqa: BLE001 — любая ошибка закрывает задачу
             code, message = failure_details(exc)
             LOGGER.exception(
@@ -278,11 +299,11 @@ class CheckWorker:
                 code,
                 self._duration(item.id, started),
             )
-            self._persist_failure(item.id, code, message)
+            self._persist_failure(item.id, code, message, item.attempts)
             return
 
         values = completion_fields(result)
-        stage, changed = self._persist_completion(item.id, values)
+        stage, changed = self._persist_completion(item.id, values, item.attempts)
         duration = self._duration(item.id, started)
         if changed:
             LOGGER.info(
@@ -311,26 +332,46 @@ class CheckWorker:
             )
         return duration
 
-    def _persist_failure(self, check_id: str, code: str, message: str) -> None:
+    def _persist_failure(
+        self, check_id: str, code: str, message: str, expected_attempt: int
+    ) -> None:
         try:
             with self.session_factory.begin() as session:
-                queue.mark_failed(session, check_id, code, message)
+                updated = queue.mark_failed(
+                    session,
+                    check_id,
+                    code,
+                    message,
+                    expected_attempt=expected_attempt,
+                )
+            if not updated:
+                LOGGER.info(
+                    "check ownership lost check_id=%s attempt=%s stage=failure",
+                    check_id,
+                    expected_attempt,
+                )
         except Exception:  # noqa: BLE001 — задача останется processing до requeue_stale
             LOGGER.exception("failed to persist failure check_id=%s", check_id)
 
     def _persist_completion(
-        self, check_id: str, values: Mapping[str, Any]
+        self,
+        check_id: str,
+        values: Mapping[str, Any],
+        expected_attempt: int,
     ) -> tuple[str, bool]:
         try:
             with self.session_factory.begin() as session:
-                return self._complete(session, check_id, values)
+                return self._complete(session, check_id, values, expected_attempt)
         except Exception:  # noqa: BLE001 — задача останется processing до requeue_stale
             LOGGER.exception("failed to persist completion check_id=%s", check_id)
             return "unknown", False
 
     @staticmethod
     def _complete(
-        session: Session, check_id: str, values: Mapping[str, Any]
+        session: Session,
+        check_id: str,
+        values: Mapping[str, Any],
+        expected_attempt: int,
     ) -> tuple[str, bool]:
         check = session.get(UploadedCheck, check_id)
         if check is None:
@@ -341,7 +382,27 @@ class CheckWorker:
                 "check already settled check_id=%s status=%s", check_id, check.status
             )
             return stage, False
-        queue.mark_completed(session, check_id, **values)
+        if check.status != queue.STATUS_PROCESSING or check.attempts != expected_attempt:
+            LOGGER.info(
+                "check ownership lost check_id=%s attempt=%s status=%s attempts=%s",
+                check_id,
+                expected_attempt,
+                check.status,
+                check.attempts,
+            )
+            return stage, False
+        if not queue.mark_completed(
+            session,
+            check_id,
+            expected_attempt=expected_attempt,
+            **values,
+        ):
+            LOGGER.info(
+                "check ownership lost check_id=%s attempt=%s stage=completed",
+                check_id,
+                expected_attempt,
+            )
+            return stage, False
         return stage, True
 
 

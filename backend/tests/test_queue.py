@@ -26,6 +26,7 @@ from sqlalchemy.exc import ProgrammingError
 from app import queue
 from app.database import create_database_engine, create_session_factory
 from app.migrations import apply_migrations
+from app.models import UploadedCheck
 from app.worker import CheckWorker
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
@@ -313,6 +314,83 @@ def test_mark_completed_writes_times_and_counts(engine, session_factory) -> None
     assert row["annotated_path"] == "/data/results/annotated.docx"
     assert row["parse_mode"] == "docx_only"
     assert row["ruleset_id"] == "5.3.0"
+
+
+def test_mark_completed_rejects_lost_ownership(engine, session_factory) -> None:
+    """Токен первой попытки не может завершить задачу после повторного захвата."""
+    check_id = _queued_check(engine)
+    with session_factory.begin() as session:
+        first = queue.claim_next(session)
+    assert first is not None and first.attempts == 1
+
+    # Имитируем возврат зависшей задачи: второй захват получает attempts=2.
+    _age_started_at(engine, check_id, timedelta(minutes=11))
+    with session_factory.begin() as session:
+        assert queue.requeue_stale(session, timedelta(minutes=10)).requeued == (
+            check_id,
+        )
+    # Снимаем паузу повтора, чтобы второй захват состоялся сразу.
+    with session_factory.begin() as session:
+        check = session.get(UploadedCheck, check_id)
+        assert check is not None
+        check.next_attempt_at = datetime.now(timezone.utc)
+    with session_factory.begin() as session:
+        second = queue.claim_next(session)
+    assert second is not None and second.attempts == 2
+
+    with session_factory.begin() as session:
+        assert (
+            queue.mark_completed(
+                session,
+                check_id,
+                expected_attempt=first.attempts,
+                total_findings=999,
+            )
+            is False
+        )
+    row = _row(engine, check_id)
+    assert row["status"] == "processing"
+    assert row["attempts"] == 2
+    assert row["total_findings"] == 0
+
+    with session_factory.begin() as session:
+        assert (
+            queue.mark_completed(
+                session,
+                check_id,
+                expected_attempt=second.attempts,
+                total_findings=5,
+            )
+            is True
+        )
+    row = _row(engine, check_id)
+    assert row["status"] == "completed"
+    assert row["attempts"] == 2
+    assert row["total_findings"] == 5
+
+
+def test_mark_failed_rejects_lost_ownership(engine, session_factory) -> None:
+    """Проигравший не может перевести чужую processing-попытку в failed."""
+    check_id = _queued_check(engine)
+    with session_factory.begin() as session:
+        claimed = queue.claim_next(session)
+    assert claimed is not None
+
+    with session_factory.begin() as session:
+        assert (
+            queue.mark_failed(
+                session,
+                check_id,
+                "internal_error",
+                "старый исполнитель",
+                expected_attempt=claimed.attempts + 1,
+            )
+            is False
+        )
+    row = _row(engine, check_id)
+    assert row["status"] == "processing"
+    assert row["error_code"] is None
+    assert row["error_message"] is None
 
 
 def test_worker_processes_check_with_runner(engine, session_factory) -> None:
