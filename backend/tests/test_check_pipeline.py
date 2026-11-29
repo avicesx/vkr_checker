@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,7 +30,13 @@ from app import queue
 from app.database import create_database_engine, create_session_factory
 from app.migrations import apply_migrations
 from app.models import Finding, UploadedCheck
-from services.check_pipeline import CheckPipelineError, OwnershipLostError, run_check
+from services.check_pipeline import (
+    CheckPipelineError,
+    OwnershipLostError,
+    cleanup_orphaned_temp_dirs,
+    run_check,
+    sanitize_error_message,
+)
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
@@ -573,3 +580,84 @@ def test_missing_check_raises(pipeline_db, tmp_path: Path) -> None:
     _engine, session_factory = pipeline_db
     with pytest.raises(CheckPipelineError):
         run_check(str(uuid4()), session_factory, tmp_path / "storage")
+
+
+def test_sanitize_error_message_strips_absolute_paths(tmp_path: Path) -> None:
+    """Санитайзер убирает Windows/POSIX пути, но не ломает URL и имя файла."""
+    source = tmp_path / "files" / "thesis.pdf"
+    storage_dir = tmp_path / "store"
+    windows = (
+        r"Failed to open file 'C:\\code\\vkr_checker\\backend\\manual_test"
+        r"\\thesis.pdf' as type pdf."
+    )
+
+    message = sanitize_error_message(windows, source=source, storage_dir=storage_dir)
+    assert "thesis.pdf" in message
+    assert "C:\\" not in message
+    assert "vkr_checker" not in message
+
+    posix = sanitize_error_message(
+        f"не удалось открыть {source} и {storage_dir}/results/{uuid4()}/report.json; "
+        "см. https://example.com/api/v1/checks",
+        source=source,
+        storage_dir=storage_dir,
+    )
+    assert str(source) not in posix
+    assert str(storage_dir) not in posix
+    assert "results/" not in posix
+    assert "https://example.com/api/v1/checks" in posix
+
+
+def test_broken_pdf_error_message_hides_paths(pipeline_db, tmp_path: Path) -> None:
+    """Битый PDF даёт понятный текст без абсолютного пути в API-поле."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / "files" / "thesis.pdf"
+    source.parent.mkdir()
+    source.write_bytes(b"%PDF-1.7\nbroken body\n")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "parse_error"
+    message = result.error_message or ""
+    assert message.strip()
+    assert "Не удалось открыть PDF" in message
+    assert "C:\\" not in message
+    assert str(source) not in message
+    assert str(storage_dir) not in message
+
+    state = _check_state(session_factory, check_id)
+    assert state.error_message == message
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_cleanup_orphaned_temp_dirs_only_old_known(tmp_path: Path) -> None:
+    """Уборка удаляет только старые временные каталоги известных префиксов."""
+    results = tmp_path / "results"
+    results.mkdir()
+    old_tmp = results / ".tmp-deadbeef"
+    old_staging = results / f".{uuid4()}.staging-dead"
+    fresh_tmp = results / ".tmp-fresh"
+    fresh_staging = results / f".{uuid4()}.staging-fresh"
+    winner = results / "check-winner"
+    unrelated = results / ".other-temp"
+    for path in (old_tmp, old_staging, fresh_tmp, fresh_staging, winner, unrelated):
+        path.mkdir()
+    (winner / "report.json").write_text("{}", encoding="utf-8")
+
+    old_time = time.time() - 1000
+    for path in (old_tmp, old_staging, winner, unrelated):
+        os.utime(path, (old_time, old_time))
+
+    removed = cleanup_orphaned_temp_dirs(results, max_age_seconds=100)
+
+    assert {path.name for path in removed} == {old_tmp.name, old_staging.name}
+    assert not old_tmp.exists()
+    assert not old_staging.exists()
+    assert fresh_tmp.exists()
+    assert fresh_staging.exists()
+    assert (winner / "report.json").is_file()
+    assert unrelated.exists()

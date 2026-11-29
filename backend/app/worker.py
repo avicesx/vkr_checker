@@ -192,6 +192,7 @@ class CheckWorker:
         self.check_timeout = float(check_timeout)
         self.concurrency = int(concurrency)
         self._stop = threading.Event()
+        self._orphans_cleaned = False
 
     @property
     def stopping(self) -> bool:
@@ -208,6 +209,7 @@ class CheckWorker:
         Возвращает ``True``, если задача была обработана, и ``False``, если
         очередь пуста. Удобно для тестов и ручных прогонов.
         """
+        self._cleanup_orphans()
         self._recover_stale()
         item = self._claim()
         if item is None:
@@ -217,6 +219,7 @@ class CheckWorker:
 
     def run_forever(self) -> None:
         """Запускает потоки опроса и завершается по ``request_stop``."""
+        self._cleanup_orphans()
         LOGGER.info(
             "worker started poll_interval=%s processing_timeout=%s "
             "check_timeout=%s concurrency=%s artifact_dir=%s",
@@ -253,6 +256,32 @@ class CheckWorker:
                 processed = False
             if not processed:
                 self._stop.wait(self.poll_interval)
+
+    def _cleanup_orphans(self) -> None:
+        """Один раз за жизнь воркера убирает временные каталоги после SIGKILL."""
+        if self._orphans_cleaned:
+            return
+        self._orphans_cleaned = True
+        if self.artifact_dir is None:
+            return
+        try:
+            from services.check_pipeline import cleanup_orphaned_temp_dirs
+
+            removed = cleanup_orphaned_temp_dirs(
+                self.artifact_dir,
+                max_age_seconds=2.0 * self.processing_timeout,
+            )
+        except Exception:  # noqa: BLE001 — уборка не должна мешать работе воркера
+            LOGGER.exception(
+                "orphan temp cleanup failed artifact_dir=%s", self.artifact_dir
+            )
+            return
+        if removed:
+            LOGGER.warning(
+                "orphan temp dirs removed count=%s paths=%s",
+                len(removed),
+                [str(path) for path in removed],
+            )
 
     def _recover_stale(self) -> None:
         with self.session_factory.begin() as session:
@@ -335,6 +364,12 @@ class CheckWorker:
     def _persist_failure(
         self, check_id: str, code: str, message: str, expected_attempt: int
     ) -> None:
+        try:
+            from services.check_pipeline import sanitize_error_message
+
+            message = sanitize_error_message(message)
+        except Exception:  # noqa: BLE001 — пайплайн мог не импортироваться
+            LOGGER.debug("error message sanitizer unavailable", exc_info=True)
         try:
             with self.session_factory.begin() as session:
                 updated = queue.mark_failed(

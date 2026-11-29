@@ -332,6 +332,9 @@ def test_broken_thesis_fails_with_parse_error(
         assert status["stage"] == "parse"
         assert status["error_code"] == "parse_error"
         assert status["error_message"] and status["error_message"].strip()
+        assert "C:\\" not in status["error_message"]
+        assert str(thesis_path) not in status["error_message"]
+        assert str(storage_dir) not in status["error_message"]
         assert status["total_findings"] == 0
         assert status["result_available"] is False
 

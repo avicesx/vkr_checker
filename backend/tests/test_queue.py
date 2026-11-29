@@ -499,6 +499,61 @@ def test_worker_marks_check_failed_when_runner_raises(engine, session_factory) -
     assert row["next_attempt_at"] is None
 
 
+def test_worker_sanitizes_paths_in_failure_message(engine, session_factory) -> None:
+    """Текст ошибки воркера не отдаёт абсолютные пути через API."""
+    check_id = _queued_check(engine)
+
+    class PipelineError(Exception):
+        error_code = "parse_error"
+        error_message = (
+            r"Failed to open file 'C:\\secret\\thesis.pdf' and /var/tmp/other.pdf"
+        )
+
+    def runner(_: str) -> None:
+        raise PipelineError("внутренности пайплайна")
+
+    worker = CheckWorker(session_factory, runner=runner, poll_interval=0.01)
+    assert worker.run_once() is True
+
+    message = _row(engine, check_id)["error_message"]
+    assert "C:\\" not in message
+    assert "secret" not in message
+    assert "/var/tmp" not in message
+    assert "thesis.pdf" in message
+
+
+def test_worker_cleans_orphaned_temp_dirs_on_start(
+    engine, session_factory, tmp_path: Path
+) -> None:
+    """Первый цикл воркера убирает старый временный каталог и не трогает свежий."""
+    storage_dir = tmp_path / "storage"
+    results = storage_dir / "results"
+    results.mkdir(parents=True)
+    old_tmp = results / ".tmp-deadbeef"
+    fresh_tmp = results / ".tmp-fresh"
+    winner = results / "check-winner"
+    for path in (old_tmp, fresh_tmp, winner):
+        path.mkdir()
+    (winner / "report.json").write_text("{}", encoding="utf-8")
+
+    old_time = time.time() - 100
+    os.utime(old_tmp, (old_time, old_time))
+    os.utime(winner, (old_time, old_time))
+
+    worker = CheckWorker(
+        session_factory,
+        runner=lambda _: None,
+        storage_dir=storage_dir,
+        poll_interval=0.01,
+        processing_timeout=10,
+    )
+    assert worker.run_once() is False
+
+    assert not old_tmp.exists()
+    assert fresh_tmp.exists()
+    assert (winner / "report.json").is_file()
+
+
 def test_worker_stops_without_starting_cycles(session_factory) -> None:
     """Запрос остановки завершает цикл потоков без обработки задач."""
     worker = CheckWorker(session_factory, runner=lambda _: None, poll_interval=0.01)

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -48,7 +49,9 @@ __all__ = [
     "CheckResult",
     "OwnershipLostError",
     "PIPELINE_STAGES",
+    "cleanup_orphaned_temp_dirs",
     "run_check",
+    "sanitize_error_message",
 ]
 
 OwnershipLostError = queue.OwnershipLostError
@@ -69,6 +72,31 @@ _CONFIDENCE_SCORES = {
     "medium": Decimal("0.5"),
     "low": Decimal("0.25"),
 }
+
+#: Таймаут обработки по умолчанию; cleanup живёт вдвое дольше (как в воркере).
+_DEFAULT_PROCESSING_TIMEOUT = 600.0
+
+#: Временные каталоги, которые пайплайн и прежние версии воркера оставляли
+#: в ``results``. Убираем только их и только по возрасту.
+_TEMP_DIR_PREFIX = ".tmp-"
+_STAGING_DIR_RE = re.compile(r"^\.[A-Za-z0-9_-]{8,}\.staging-")
+
+#: Пути в текстах исключений. Windows-путь может прийти с удвоенными
+#: обратными слэшами (pymupdf), поэтому замена делается и по вариантам пути.
+_WINDOWS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]+"
+    r"(?:[^\\/:\r\n<>|\"'*?]+[\\/]+)*[^\\/:\r\n<>|\"'*?]*"
+)
+#: Ведущий слэш не должен быть частью URL (``https://...``).
+_POSIX_PATH_RE = re.compile(
+    r"(?<![\w:/])/(?:[^\s/\\:*?\"<>|]+/)+[^\s/\\:*?\"<>|]*"
+)
+#: Внутренние пути артефактов: ``results/<id>/report.json``, ``files/<id>/...``.
+_INTERNAL_PATH_RE = re.compile(
+    r"(?<![\w-])(?:results|files)[\\/][0-9A-Za-z-]{8,}(?:[\\/][^\s'\"<>|]*)?"
+)
+
+_DEFAULT_ERROR_MESSAGE = "Не удалось выполнить проверку."
 
 
 class CheckPipelineError(RuntimeError):
@@ -122,6 +150,137 @@ def _remove_results(
         shutil.rmtree(final_dir, ignore_errors=True)
 
 
+def _orphan_max_age_seconds() -> float:
+    """Возраст, после которого временный каталог считается осиротевшим."""
+    raw = os.environ.get("PROCESSING_TIMEOUT")
+    timeout = _DEFAULT_PROCESSING_TIMEOUT
+    if raw:
+        try:
+            candidate = float(raw)
+        except ValueError:
+            logger.warning(
+                "PROCESSING_TIMEOUT=%r не число; использую %s",
+                raw,
+                _DEFAULT_PROCESSING_TIMEOUT,
+            )
+        else:
+            if candidate > 0:
+                timeout = candidate
+            else:
+                logger.warning(
+                    "PROCESSING_TIMEOUT=%r должен быть положительным", raw
+                )
+    return 2.0 * timeout
+
+
+def _is_temp_artifact_dir(name: str) -> bool:
+    """True для каталогов, которые пайплайн создаёт до публикации результата."""
+    return name.startswith(_TEMP_DIR_PREFIX) or bool(_STAGING_DIR_RE.match(name))
+
+
+def cleanup_orphaned_temp_dirs(
+    results_dir: str | Path,
+    *,
+    max_age_seconds: Optional[float] = None,
+    now: Optional[float] = None,
+) -> list[Path]:
+    """Удаляет старые временные каталоги внутри ``results``.
+
+    После SIGKILL воркер не успевает убрать ``results/.tmp-*`` или
+    ``results/.<id>.staging-*``. Чистим только такие каталоги, только
+    непосредственных детей ``results`` и только если они старше
+    ``max_age_seconds`` (по умолчанию 2 × ``PROCESSING_TIMEOUT``). Свежие
+    каталоги и итоговые каталоги проверок не трогаем; ошибки файловой системы
+    пишем в лог и продолжаем уборку.
+    """
+    if max_age_seconds is None:
+        max_age = _orphan_max_age_seconds()
+    else:
+        max_age = float(max_age_seconds)
+    if max_age <= 0:
+        logger.warning("Возраст уборки временных каталогов должен быть > 0")
+        return []
+
+    root = Path(results_dir)
+    try:
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("Не удалось прочитать каталог результатов %s: %s", root, exc)
+        return []
+
+    current_time = time.time() if now is None else float(now)
+    removed: list[Path] = []
+    for entry in entries:
+        if not _is_temp_artifact_dir(entry.name):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if current_time - entry.stat().st_mtime <= max_age:
+                continue
+            shutil.rmtree(entry)
+        except OSError as exc:
+            logger.warning("Не удалось удалить временный каталог %s: %s", entry, exc)
+            continue
+        removed.append(entry)
+
+    if removed:
+        logger.info(
+            "Удалены осиротевшие временные каталоги: %s",
+            ", ".join(str(path) for path in removed),
+        )
+    return removed
+
+
+def _last_path_segment(match: re.Match[str]) -> str:
+    """Оставляет от найденного абсолютного пути только имя файла."""
+    value = match.group(0).rstrip("\\/")
+    if not value:
+        return ""
+    return re.split(r"[\\/]+", value)[-1]
+
+
+def _redact_known_path(text: str, path: Optional[Path]) -> str:
+    """Заменяет конкретный путь (и его экранированные варианты) на имя файла."""
+    if path is None:
+        return text
+    raw = str(path)
+    variants = {raw, raw.replace("\\", "\\\\"), Path(raw).as_posix()}
+    for variant in sorted(variants, key=len, reverse=True):
+        if variant:
+            text = text.replace(variant, path.name)
+    return text
+
+
+def sanitize_error_message(
+    text: str,
+    *,
+    source: Optional[Path] = None,
+    storage_dir: Optional[Path] = None,
+) -> str:
+    """Готовит безопасный для API текст ошибки без абсолютных и внутренних путей.
+
+    Полный текст исключения (с путями) остаётся только в логе: в
+    ``upload_check.error_message`` и ответе API попадает человеческое описание.
+    """
+    value = " ".join(str(text or "").split())
+    if not value:
+        return _DEFAULT_ERROR_MESSAGE
+    value = _redact_known_path(value, source)
+    value = _redact_known_path(value, storage_dir)
+    value = _WINDOWS_PATH_RE.sub(_last_path_segment, value)
+    value = _POSIX_PATH_RE.sub(_last_path_segment, value)
+    value = _INTERNAL_PATH_RE.sub(_last_path_segment, value)
+    value = " ".join(value.split())
+    if not value:
+        return _DEFAULT_ERROR_MESSAGE
+    if len(value) > 2000:
+        value = value[:1997].rstrip() + "..."
+    return value
+
+
 def _secure_results(root: Path) -> None:
     """Ограничивает доступ к опубликованным артефактам: каталоги 0700, файлы 0600.
 
@@ -155,11 +314,19 @@ def _ownership_error(
     )
 
 
-def _describe_exception(exc: BaseException, source: Path) -> str:
-    """Короткое сообщение об ошибке без абсолютного пути к файлу."""
-    text = str(exc).strip() or exc.__class__.__name__
-    text = text.replace(str(source), source.name)
-    return " ".join(text.split())[:2000] or exc.__class__.__name__
+def _describe_exception(
+    exc: BaseException,
+    source: Path,
+    storage_dir: Optional[Path] = None,
+) -> str:
+    """Короткое сообщение об ошибке без абсолютного пути к файлу.
+
+    Полный текст исключения пишется в лог воркера: он может содержать путь
+    пользователя и нужен только для диагностики.
+    """
+    raw = str(exc).strip() or exc.__class__.__name__
+    logger.warning("Детали ошибки пайплайна: %s", raw)
+    return sanitize_error_message(raw, source=source, storage_dir=storage_dir)
 
 
 def _load_check(session_factory: _SESSION_FACTORY, check_id: str) -> Optional[_CheckRow]:
@@ -236,7 +403,10 @@ def _enter_stage(
         raise
     except Exception as exc:  # pragma: no cover - защита от сбоя БД
         _remove_results(staging_dir=staging_dir)
-        raise CheckPipelineError(f"не удалось обновить стадию проверки: {exc}") from exc
+        raise CheckPipelineError(
+            "не удалось обновить стадию проверки: "
+            f"{sanitize_error_message(str(exc))}"
+        ) from exc
 
 
 def _fail(
@@ -260,6 +430,7 @@ def _fail(
     удаляются только после fencing-проверки под блокировкой строки, поэтому
     проигравший не может испортить результат победителя.
     """
+    message = sanitize_error_message(message)
     _remove_results(staging_dir=staging_dir)
     with session_factory.begin() as session:
         check = session.scalar(
@@ -443,6 +614,9 @@ def run_check(
     started_at = _utcnow()
     started_monotonic = time.monotonic()
     storage = Path(storage_dir).expanduser().resolve()
+    results_root = storage / "results"
+    final_dir = results_root / check_id
+    cleanup_orphaned_temp_dirs(results_root)
 
     row = _load_check(session_factory, check_id)
     if row is None:
@@ -451,7 +625,6 @@ def run_check(
 
     suffix = source.suffix.lower()
     derived_mode = _PARSE_MODE_BY_SUFFIX.get(suffix)
-    final_dir = storage / "results" / check_id
     active_parse_mode = derived_mode
 
     if derived_mode is None:
@@ -516,7 +689,10 @@ def run_check(
             check_id,
             expected_attempt=expected_attempt,
             code="ruleset_error",
-            message=f"Не удалось загрузить набор правил: {_describe_exception(exc, source)}",
+            message=(
+                "Не удалось загрузить набор правил: "
+                f"{_describe_exception(exc, source, storage)}"
+            ),
             stage="rules",
             parse_mode=active_parse_mode,
             ruleset_id=row.ruleset_id,
@@ -525,7 +701,6 @@ def run_check(
             started_monotonic=started_monotonic,
         )
 
-    results_root = final_dir.parent
     try:
         results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -540,7 +715,10 @@ def run_check(
             check_id,
             expected_attempt=expected_attempt,
             code="storage_error",
-            message=f"Не удалось подготовить каталог результатов: {exc}",
+            message=(
+                "Не удалось подготовить каталог результатов: "
+                f"{sanitize_error_message(str(exc), source=source, storage_dir=storage)}"
+            ),
             stage=None,
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -559,12 +737,20 @@ def run_check(
     try:
         document = parse_document(source, mode=active_parse_mode)
     except Exception as exc:
+        detail = _describe_exception(exc, source, storage)
+        if active_parse_mode == "pdf_only":
+            message = (
+                "Не удалось открыть PDF: файл повреждён или не является "
+                "корректным PDF."
+            )
+        else:
+            message = f"Не удалось разобрать документ: {detail}"
         return _fail(
             session_factory,
             check_id,
             expected_attempt=expected_attempt,
             code="parse_error",
-            message=f"Не удалось разобрать документ: {_describe_exception(exc, source)}",
+            message=message,
             stage="parse",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -587,7 +773,7 @@ def run_check(
             check_id,
             expected_attempt=expected_attempt,
             code="ruleset_error",
-            message=f"Ошибка движка правил: {_describe_exception(exc, source)}",
+            message=f"Ошибка движка правил: {_describe_exception(exc, source, storage)}",
             stage="rules",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -610,7 +796,7 @@ def run_check(
             check_id,
             expected_attempt=expected_attempt,
             code="report_error",
-            message=f"Не удалось собрать отчёт: {_describe_exception(exc, source)}",
+            message=f"Не удалось собрать отчёт: {_describe_exception(exc, source, storage)}",
             stage="report",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -641,7 +827,7 @@ def run_check(
             check_id,
             expected_attempt=expected_attempt,
             code="annotation_error",
-            message=f"Не удалось аннотировать документ: {_describe_exception(exc, source)}",
+            message=f"Не удалось аннотировать документ: {_describe_exception(exc, source, storage)}",
             stage="annotation",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -692,7 +878,10 @@ def run_check(
             check_id,
             expected_attempt=expected_attempt,
             code="storage_error",
-            message=f"Не удалось записать артефакты: {exc}",
+            message=(
+                "Не удалось записать артефакты: "
+                f"{sanitize_error_message(str(exc), source=source, storage_dir=storage)}"
+            ),
             stage="annotation",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -708,6 +897,7 @@ def run_check(
     duration = time.monotonic() - started_monotonic
 
     publication_error: Optional[OSError] = None
+    publication_message: Optional[str] = None
     try:
         with session_factory.begin() as session:
             check = session.scalar(
@@ -738,13 +928,17 @@ def run_check(
                 _secure_results(final_dir)
             except OSError as exc:
                 publication_error = exc
+                publication_message = (
+                    "Не удалось заменить каталог результатов: "
+                    f"{sanitize_error_message(str(exc), source=source, storage_dir=storage)}"
+                )
                 _remove_results(final_dir=final_dir, staging_dir=staging_dir)
                 session.execute(delete(Finding).where(Finding.check_id == check_id))
                 check.status = "failed"
                 check.finished_at = finished_at
                 check.stage = "annotation"
                 check.error_code = "storage_error"
-                check.error_message = f"Не удалось заменить каталог результатов: {exc}"
+                check.error_message = publication_message
                 check.total_findings = 0
                 check.error_count = 0
                 check.warning_count = 0
@@ -793,7 +987,8 @@ def run_check(
             ruleset_version=active_ruleset.ruleset_version,
             error_code="storage_error",
             error_message=(
-                f"Не удалось заменить каталог результатов: {publication_error}"
+                publication_message
+                or "Не удалось заменить каталог результатов."
             ),
             duration_seconds=duration,
         )
