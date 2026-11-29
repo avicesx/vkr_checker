@@ -26,8 +26,9 @@
 
 * в pdf_only гарнитура сверяется по нормализованному имени: запись шрифта PDF
   (``TimesNewRoman``, ``ABCDEF+…``) не шумит, а настоящая другая гарнитура
-  (``LiberationSans``, ``NimbusRomNo9L``) — реальное нарушение; отступы в PDF не
-  проверяются как ненадежный источник;
+  (``LiberationSans``, ``NimbusRomNo9L``) — реальное нарушение; отступы в PDF
+  измеряются геометрически (measured) и дают единичные находки, а склейки
+  списков и библиографии отфильтрованы;
 * служебные зоны (УРФУ-титул и лист задания Бутакова на стр. 3, подписная
   строка «(подпись)» 10 pt у Бикчуркиной, титульные строки прокси-сервера и
   Смолиной) не дают нарушений шрифта и отступа;
@@ -253,8 +254,11 @@ URGPU_NOISE_BASELINE_BY_RULE: Dict[str, int] = {
 }
 URGPU_NOISE_BASELINE = 827
 
-#: Итог корпуса после правок f1–f6 и t12: font 0, indent 0, остальное — реальные находки.
-TOTAL_NOISE_TARGET = 148
+#: Итог корпуса после правок f1–f6, t12 и t23: font 0, indent 45 (36 — реальный
+#: ноль красной строки в DOCX, 9 — измеренные нули в PDF после перевода
+#: indent_first_line в pdf_only из not_assessed в measured), остальное — реальные
+#: находки. Склейки списков и библиографии в PDF отфильтрованы чекером.
+TOTAL_NOISE_TARGET = 157
 
 #: Допуск полей страницы в pdf_only: шире docx-допуска (1.0 мм) до 1.5 мм (t3).
 PDF_MARGIN_TOLERANCE_MM = 1.5
@@ -407,7 +411,7 @@ def test_pdf_only_font_family_check_is_enabled(corpus: Dict[str, CorpusDoc]) -> 
 
 @requires_corpus
 def test_pdf_only_indent_noise_below_three_percent(corpus: Dict[str, CorpusDoc]) -> None:
-    """Отступы в pdf_only дают меньше 3 % блоков: красная строка не измеряется."""
+    """Отступы в pdf_only измеряются: находки есть, но их меньше 3 % блоков."""
     for doc in _pdf_docs(corpus):
         total_blocks = len(doc.parsed.blocks)
         indent_noise = len(doc.violations(INDENT_RULE_ID))
@@ -415,8 +419,12 @@ def test_pdf_only_indent_noise_below_three_percent(corpus: Dict[str, CorpusDoc])
             f"{doc.filename}: {indent_noise} нарушений отступа на {total_blocks} "
             f"блоков — больше 3 %"
         )
-        # Сейчас честное измерение отступа в PDF невозможно, поэтому шума нет.
-        assert indent_noise == 0
+        # Отступ в PDF — измерение по геометрии, поэтому находки допустимы,
+        # но только как measured: иначе источник снова стал бы догадкой.
+        assert all(
+            violation.evidence == "measured"
+            for violation in doc.violations(INDENT_RULE_ID)
+        )
 
 
 @requires_corpus

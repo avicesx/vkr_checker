@@ -243,15 +243,41 @@ def _check_heading_page_break_rule(
     Страница заголовка сравнивается со страницей окончания предыдущего
     непустого абзаца. Пустые абзацы и разрывы перед ними не считаются
     содержимым: иначе глава, начатая сразу после пустой строки, выглядела бы
-    нарушением. В PDF границы страниц точные, в DOCX — оценка по разрывам.
+    нарушением. В DOCX страницы расставлены оценкой, в PDF проверка не
+    выполняется: намеренный разрыв там неотличим от вёрстки (см. ветку выше).
     Требование и запрет разрыва — разные смыслы, поэтому в профиле это два
     правила: глава обязана начинаться с новой страницы, параграф — нет.
     """
+    if _is_pdf_only(document):
+        # PDF не хранит pageBreakBefore/w:br: страница начинается там, где
+        # закончилась вёрстка, и намеренный разрыв неотличим от переноса.
+        # Считать оценку по page_start_est здесь нельзя — это была бы догадка.
+        return [], 0, _build_assessment(
+            rule,
+            "not_assessed",
+            expected_text=rule.message,
+            observed_text=(
+                "PDF не сохраняет pageBreakBefore/w:br: разрыв страницы "
+                "неотличим от вёрстки, начало разделов не оценивается"
+            ),
+            confidence="low",
+            details={
+                "objects_checked": 0,
+                "violations": 0,
+                "page_mode": "pdf_exact",
+                "reason": "pdf_page_break_not_preserved",
+            },
+            note=(
+                "Проверьте вручную, что главы и разделы начинаются с новой "
+                "страницы: в PDF намеренный разрыв неотличим от переноса текста"
+            ),
+        )
+
     roles = set(rule.params.roles)
     forbidden_roles = set(rule.params.forbid_new_page_roles)
-    # В PDF границы страниц точные, поэтому оценка по page_start_est надёжна.
-    # Явный разрыв нужен только там, где страницы DOCX расставлены оценкой.
-    explicit_mode = rule.params.require_page_break and not _is_pdf_only(document)
+    # PDF отсечен выше: в DOCX страницы расставлены оценкой, поэтому для глав
+    # проверяется явный разрыв, а не сравнение page_start_est.
+    explicit_mode = rule.params.require_page_break
     all_records = _heading_records(document, rule.target)
     chapters = [
         record
@@ -273,7 +299,8 @@ def _check_heading_page_break_rule(
         and record.node.semantic_role not in roles
     ]
     violations: List[Violation] = []
-    confidence = "high" if _is_pdf_only(document) else "medium"
+    # PDF сюда не доходит: для него выше стоит not_assessed.
+    confidence = "medium"
 
     explicit_breaks_found = _has_explicit_page_breaks(document)
     if explicit_mode and chapters and not explicit_breaks_found:

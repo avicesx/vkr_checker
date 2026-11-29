@@ -382,13 +382,60 @@ def test_pdf_centered_paragraph_has_no_measured_indent() -> None:
 # ---------------------------------------------------------------------
 
 
-def test_pdf_only_indent_rule_creates_no_violations(pdf_only_document: ParsedDocument) -> None:
-    """pdf_only: правило отступов не применяется — ложных «0 мм» больше нет."""
-    report = _indent_engine().check(pdf_only_document)
+def _with_pdf_first_line_indent(
+    document: ParsedDocument, indent_mm: float
+) -> ParsedDocument:
+    """Подменяет измеренный отступ первой строки у всех PDF-абзацев."""
+    blocks = []
+    for block in document.blocks:
+        if (
+            isinstance(block, ParagraphBlock)
+            and block.effective_props.indent_first_line_source == "pdf_estimate"
+        ):
+            props = block.effective_props.model_copy(
+                update={"indent_first_line_mm": indent_mm}
+            )
+            block = block.model_copy(update={"effective_props": props})
+        blocks.append(block)
+    return document.model_copy(update={"blocks": blocks})
 
-    assert report.violations == []
-    assert report.summary.objects_checked == 0
-    assert report.summary.by_rule == {}
+
+def test_pdf_indent_tolerance_boundary(pdf_only_document: ParsedDocument) -> None:
+    """Ровно 2,5 мм от ожидания — ещё pass, 2,6 мм — уже warning."""
+    at_boundary = _indent_engine(first_line_mm=12.5).check(
+        _with_pdf_first_line_indent(pdf_only_document, 10.0)
+    )
+
+    assert at_boundary.violations == []
+    assert at_boundary.assessments[0].status == "pass"
+    assert at_boundary.assessments[0].evidence == "measured"
+
+    just_outside = _indent_engine(first_line_mm=12.5).check(
+        _with_pdf_first_line_indent(pdf_only_document, 9.9)
+    )
+
+    assert just_outside.violations
+    assert all(
+        violation.rule_id == "indent_first_line"
+        and violation.evidence == "measured"
+        and violation.kind == "warning"
+        for violation in just_outside.violations
+    )
+
+
+def test_pdf_only_indent_rule_is_measured(pdf_only_document: ParsedDocument) -> None:
+    """pdf_only: красная строка измеряется, нарушение даёт warning, а не молчание."""
+    report = _indent_engine(first_line_mm=12.5).check(pdf_only_document)
+
+    assert report.violations, "абзацы с нулевой красной строкой должны нарушать правило"
+    assert all(v.evidence == "measured" for v in report.violations)
+    assert all(v.kind == "warning" for v in report.violations)
+    assert all(v.confidence == "medium" for v in report.violations)
+    assert report.summary.objects_checked > 0
+    assert report.summary.by_rule == {"indent_first_line": len(report.violations)}
+    assessment = report.assessments[0]
+    assert assessment.status == "fail"
+    assert assessment.evidence == "measured"
 
 
 def test_pdf_only_font_family_is_checked_by_normalized_name(

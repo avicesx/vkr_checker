@@ -659,7 +659,8 @@ def test_line_spacing_pdf_only_single_spacing_fails() -> None:
     assert len(report.violations) == 1
     assert report.violations[0].found["source"] == "pdf_leading"
     assert report.violations[0].found["ratio"] == 1.0
-    assert report.passed is False
+    assert report.violations[0].kind == "warning"
+    assert report.passed is True
 
 
 def test_line_spacing_pdf_falls_back_to_page_ratios() -> None:
@@ -837,7 +838,8 @@ def test_line_spacing_pdf_converts_to_word_multiplier(
             typographic_ratio / 1.15,
             abs=1e-4,
         )
-        assert report.passed is False
+        assert report.violations[0].kind == "warning"
+        assert report.passed is True
 
 
 @pytest.mark.parametrize(

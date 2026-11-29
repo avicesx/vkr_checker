@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import re
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from lxml import etree
 
 from parser.core.schema import (
@@ -25,6 +25,14 @@ from parser.core.schema import (
     TableCell,
     TableRow,
 )
+from .anchor import (
+    grid_before,
+    grid_columns,
+    grid_span,
+    iter_cell_children,
+    iter_table_cells,
+    iter_table_rows,
+)
 from .style_resolver import (
     NS,
     StyleCascadeResolver,
@@ -33,7 +41,6 @@ from .style_resolver import (
     eighths_to_pt,
     parse_oxml_bool,
     safe_fromstring,
-    safe_int,
     w_attr,
 )
 
@@ -58,37 +65,6 @@ RE_TABLE_CONTINUATION = re.compile(
     r"^\s*(?:продолжение|окончание)\s+таблицы\s+([А-ЯЁA-Z]?\s*\d+(?:\.\d+)*)\b",
     re.IGNORECASE,
 )
-
-
-def iter_unwrapped_elements(
-    parent: etree._Element, allowed_local_names: Tuple[str, ...]
-) -> Iterator[etree._Element]:
-    """
-    Итерирует потомков, прозрачно раскрывая контейнеры-обёртки вокруг строк, ячеек и абзацев:
-    w:sdt/w:sdtContent, w:customXml, w:smartTag, w:ins, w:moveTo и mc:AlternateContent.
-    Word и LibreOffice активно оборачивают w:tr/w:tc/w:p в w:sdt, из-за чего прямой
-    findall("w:tr") терял целые строки и ячейки таблицы.
-    """
-    for child in parent:
-        if not isinstance(child.tag, str):
-            continue
-        local = etree.QName(child).localname
-        if local in allowed_local_names:
-            yield child
-        elif local == "sdt":
-            sdt_content = child.find("w:sdtContent", namespaces=NS)
-            if sdt_content is not None:
-                yield from iter_unwrapped_elements(sdt_content, allowed_local_names)
-        elif local in ("customXml", "smartTag", "ins", "moveTo"):
-            yield from iter_unwrapped_elements(child, allowed_local_names)
-        elif local == "AlternateContent":
-            for branch in child:
-                if (
-                    isinstance(branch.tag, str)
-                    and etree.QName(branch).localname in ("Choice", "Fallback")
-                ):
-                    yield from iter_unwrapped_elements(branch, allowed_local_names)
-                    break
 
 
 class TableParser:
@@ -271,7 +247,7 @@ class TableParser:
             exceeds_width = effective_right_edge > (page_text_area_width_mm + 1.5)
 
         # 4. Проход по строкам и построение 2D-матрицы ячеек
-        tr_elements = list(iter_unwrapped_elements(tbl_elem, ("tr",)))
+        tr_elements = list(iter_table_rows(tbl_elem))
         num_rows = len(tr_elements)
         num_cols_est = max(len(grid_widths_mm), self._estimate_max_cols(tr_elements))
 
@@ -291,7 +267,7 @@ class TableParser:
             row_height_rule = "auto"
             is_header = False
             cant_split = False
-            grid_before = 0
+            row_grid_before = grid_before(tr_el)
             row_cnf_bits: Optional[str] = None
             row_bdr_override: Optional[BoxBorders] = None
 
@@ -307,10 +283,6 @@ class TableParser:
 
                 is_header = parse_oxml_bool(tr_pr.find("w:tblHeader", namespaces=NS)) is True
                 cant_split = parse_oxml_bool(tr_pr.find("w:cantSplit", namespaces=NS)) is True
-
-                gb_el = tr_pr.find("w:gridBefore", namespaces=NS)
-                if gb_el is not None and w_attr(gb_el, "val") is not None:
-                    grid_before = max(0, safe_int(w_attr(gb_el, "val"), 0) or 0)
 
                 cnf_el = tr_pr.find("w:cnfStyle", namespaces=NS)
                 if cnf_el is not None:
@@ -335,13 +307,12 @@ class TableParser:
             row_max_end_page = current_page
             row_has_break = False
 
-            col_cursor = grid_before
             cells_parsed: List[TableCell] = []
-            tc_elements = list(iter_unwrapped_elements(tr_el, ("tc",)))
+            tc_columns = list(grid_columns(tr_el, num_cols_est))
 
-            for tc_idx, tc_el in enumerate(tc_elements):
+            for tc_idx, (col_cursor, tc_el) in enumerate(tc_columns):
                 tc_pr = tc_el.find("w:tcPr", namespaces=NS)
-                col_span = 1
+                col_span = grid_span(tc_el)
                 v_merge_state = "none"
                 cell_width_mm: Optional[float] = None
                 v_align = "top"
@@ -353,11 +324,6 @@ class TableParser:
                 cell_cnf_bits: Optional[str] = None
 
                 if tc_pr is not None:
-                    # Горизонтальное объединение (w:gridSpan)
-                    gs_el = tc_pr.find("w:gridSpan", namespaces=NS)
-                    if gs_el is not None and w_attr(gs_el, "val") is not None:
-                        col_span = max(1, safe_int(w_attr(gs_el, "val"), 1) or 1)
-
                     # Вертикальное объединение (w:vMerge)
                     vm_el = tc_pr.find("w:vMerge", namespaces=NS)
                     if vm_el is not None:
@@ -444,7 +410,7 @@ class TableParser:
                 text_parts: List[str] = []
 
                 child_idx = 0
-                for child_el in iter_unwrapped_elements(tc_el, ("p", "tbl")):
+                for child_el in iter_cell_children(tc_el):
                     local_tag = etree.QName(child_el).localname
                     child_block_id = f"{cell_id}_{local_tag}{child_idx}"
                     child_idx += 1
@@ -514,8 +480,12 @@ class TableParser:
 
                 cell_direct_borders[cell_id] = (row_bdr_override, tc_direct_bdr)
                 cells_parsed.append(cell_obj)
-                col_cursor += col_span
 
+            col_cursor = (
+                tc_columns[-1][0] + grid_span(tc_columns[-1][1])
+                if tc_columns
+                else row_grid_before
+            )
             if col_cursor > num_cols_est:
                 num_cols_est = col_cursor
 
@@ -812,20 +782,9 @@ class TableParser:
         """Оценивает число колонок по максимальной сумме gridSpan в строках."""
         max_c = 0
         for tr in tr_elements:
-            c_count = 0
-            tr_pr = tr.find("w:trPr", namespaces=NS)
-            if tr_pr is not None:
-                gb = tr_pr.find("w:gridBefore", namespaces=NS)
-                if gb is not None and w_attr(gb, "val") is not None:
-                    c_count += max(0, safe_int(w_attr(gb, "val"), 0) or 0)
-            for tc in iter_unwrapped_elements(tr, ("tc",)):
-                tc_pr = tc.find("w:tcPr", namespaces=NS)
-                span = 1
-                if tc_pr is not None:
-                    gs = tc_pr.find("w:gridSpan", namespaces=NS)
-                    if gs is not None and w_attr(gs, "val") is not None:
-                        span = max(1, safe_int(w_attr(gs, "val"), 1) or 1)
-                c_count += span
+            c_count = grid_before(tr)
+            for tc in iter_table_cells(tr):
+                c_count += grid_span(tc)
             if c_count > max_c:
                 max_c = c_count
         return max(1, max_c)

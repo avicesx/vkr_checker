@@ -14,6 +14,7 @@ from ..rules import (
     FontRule,
     IndentRule,
 )
+from ..verification import TOLERANCE_GROUPS
 from .builders import (
     _build_assessment,
     _build_violation,
@@ -242,6 +243,66 @@ def _definition_list_block_ids(targets: List[ParagraphBlock]) -> Set[str]:
     return excluded
 
 
+#: Начало элемента списка или записи библиографии в PDF-блоке: маркер ``-``,
+#: ``−``, ``•``, номер ``1.``/``1)``, буква ``а)``, а также маркер в скобках.
+#: В PDF маркер может быть слит с текстом (``-наличие``, ``1.Архимейцева``).
+_PDF_LIST_ITEM_RE = re.compile(
+    r"^\s*(?:[-−–—•*]|\d{1,3}[.)]|\([^)]{0,4}\)|[A-Za-zА-Яа-яЁё][.)])\s*\S"
+)
+
+#: Начало строки-продолжения склеенного PDF-блока: строчная буква или знак
+#: препинания/закрывающая скобка. Такой блок начат не с абзаца прозы.
+_PDF_CONTINUATION_RE = re.compile(r"^\s*(?:[a-zа-яё]|[),;:.!?»)\]])")
+
+#: Конец PDF-блока, после которого следующий блок — продолжение той же фразы.
+#: Такой блок начат не с красной строки, и требовать от него отступ нельзя.
+_PDF_CONTINUATION_TAIL_RE = re.compile(r"(?:[,;(\-–—]|(?<=[а-яёa-z]))\s*$")
+
+
+def _pdf_indent_comparable(paragraph: ParagraphBlock) -> bool:
+    """Проверяет, что PDF-блок начинается с абзаца прозы, а не со склейки.
+
+    PDF-парсер иногда склеивает соседние строки списка или библиографии в один
+    блок и не помечает его как ``list_info``. Красная строка такого блока
+    измеряется от второй строки пункта, а не от продолжения прозы, поэтому
+    сравнивать её с требованием нельзя: получится ложное «0 мм» или висячий
+    отступ. Пропускаются только очевидные склейки: элемент списка и строка,
+    начатая строчной буквой или знаком препинания.
+
+    :param paragraph: абзац верхнего уровня из PDF-разбора.
+    :return: ``True``, если измеренный отступ относится к началу абзаца.
+    """
+    text = paragraph.text_visible or ""
+    if not text.strip():
+        return False
+    return not (
+        _PDF_LIST_ITEM_RE.match(text) or _PDF_CONTINUATION_RE.match(text)
+    )
+
+
+def _pdf_previous_texts(document: ParsedDocxDocument) -> Dict[str, str]:
+    """Возвращает текст предыдущего абзаца для каждого блока верхнего уровня.
+
+    PDF-парсер режет прозу на блоки по геометрии страницы, поэтому абзац может
+    закончиться посреди фразы, а его продолжение стать отдельным блоком с
+    нулевым отступом. Чтобы не требовать красную строку от продолжения, правилу
+    нужен текст предыдущего блока.
+
+    :param document: документ в режиме ``pdf_only``.
+    :return: отображение ``block_id`` → текст предыдущего абзаца.
+    """
+    previous: Dict[str, str] = {}
+    last_text: Optional[str] = None
+    for block in document.blocks:
+        text = getattr(block, "text_visible", None)
+        if not isinstance(text, str):
+            continue
+        if last_text is not None:
+            previous[block.block_id] = last_text.strip()
+        last_text = text
+    return previous
+
+
 def _check_indent_rule(
     rule: IndentRule,
     document: ParsedDocxDocument,
@@ -249,38 +310,26 @@ def _check_indent_rule(
 ) -> Tuple[List[Violation], int, RuleAssessment]:
     """Сравнивает эффективные отступы абзацев с ожиданием правила.
 
-    В ``pdf_only`` отступы абзаца не проверяются, хотя измерение есть: парсер
-    считает красную строку как сдвиг первой строки относительно второй. Как
-    источник требования отступ ненадежен — маркер списка или выключка сдвигают
-    первую строку и дают ложные +20 мм и больше, — поэтому правило не создает
-    нарушений и не увеличивает счетчик проверенных объектов. Измеренные
-    значения остаются в разборе (`ParagraphPropertiesEffective`).
+    В ``pdf_only`` красная строка измеряется геометрически как сдвиг первой
+    строки относительно второй, поэтому правило проверяется в режиме
+    ``measured`` с допуском группы ``indent_first_line``. Абзацы, для которых
+    парсер не смог измерить отступ (``pdf_unmeasured``), не оцениваются: если
+    измеримых абзацев нет, правило уходит в ``not_assessed``, а не в оценку.
+    Склейки списков и библиографии, которые PDF-парсер не пометил как
+    ``list_info``, тоже пропускаются: у них первая строка — маркер пункта, а не
+    начало абзаца прозы.
 
     Строки списка определений/глоссария («БД - база данных») набирают без
     красной строки намеренно: это перечень терминов, а не абзацы прозы. Такие
     строки исключаются из области проверки по форме строки и нулевому отступу,
     чтобы не требовать в них 12,5 мм.
     """
-    if _is_pdf_only(document):
-        return (
-            [],
-            0,
-            _build_assessment(
-                rule,
-                "not_assessed",
-                expected_text=rule.message,
-                observed_text=(
-                    "отступы абзацев в pdf_only не оцениваются: "
-                    "источник измерения ненадежен"
-                ),
-                confidence="low",
-                details={"objects_checked": 0, "violations": 0, "source": "pdf_only"},
-                note=(
-                    "Красная строка в PDF — сдвиг первой строки относительно второй; "
-                    "маркер списка или выключка дают ложные отклонения"
-                ),
-            ),
-        )
+    pdf_only = _is_pdf_only(document)
+    tolerance_mm = (
+        TOLERANCE_GROUPS["indent_first_line"].tolerance
+        if pdf_only
+        else rule.params.tolerance_mm
+    )
 
     violations: List[Violation] = []
     targets = _paragraph_targets(document, rule.target, contexts)
@@ -292,21 +341,46 @@ def _check_indent_rule(
             if paragraph.block_id not in definition_list_ids
         ]
 
+    checked = 0
+    pdf_unmeasured = 0
+    pdf_non_prose = 0
+    previous_text = _pdf_previous_texts(document) if pdf_only else {}
     for paragraph in targets:
         props = paragraph.effective_props
+        expected_raw = {
+            "first_line_mm": rule.params.first_line_mm,
+            "left_mm": rule.params.left_mm,
+            "right_mm": rule.params.right_mm,
+        }
+        actual_raw = {
+            "first_line_mm": props.indent_first_line_mm,
+            "left_mm": props.indent_left_mm,
+            "right_mm": props.indent_right_mm,
+        }
+        if pdf_only:
+            if props.indent_first_line_source != "pdf_estimate":
+                pdf_unmeasured += 1
+                continue
+            if not _pdf_indent_comparable(paragraph):
+                pdf_non_prose += 1
+                continue
+            tail = previous_text.get(paragraph.block_id, "")
+            if tail and _PDF_CONTINUATION_TAIL_RE.search(tail):
+                pdf_non_prose += 1
+                continue
+            if not any(
+                expected_raw[field] is not None
+                and actual_raw[field] is not None
+                for field in actual_raw
+            ):
+                pdf_unmeasured += 1
+                continue
+        checked += 1
         expected_values, found_values, expected_parts, found_parts = _compare_measures(
-            expected_values={
-                "first_line_mm": rule.params.first_line_mm,
-                "left_mm": rule.params.left_mm,
-                "right_mm": rule.params.right_mm,
-            },
-            actual_values={
-                "first_line_mm": props.indent_first_line_mm,
-                "left_mm": props.indent_left_mm,
-                "right_mm": props.indent_right_mm,
-            },
+            expected_values=expected_raw,
+            actual_values=actual_raw,
             labels=INDENT_LABELS,
-            tolerance=rule.params.tolerance_mm,
+            tolerance=tolerance_mm,
             unit="мм",
         )
         if not expected_values:
@@ -325,20 +399,51 @@ def _check_indent_rule(
             )
         )
 
+    if pdf_only and checked == 0:
+        return (
+            [],
+            0,
+            _build_assessment(
+                rule,
+                "not_assessed",
+                expected_text=rule.message,
+                observed_text=(
+                    "PDF не позволил измерить красную строку ни в одном абзаце "
+                    "области действия"
+                ),
+                confidence="low",
+                details={
+                    "objects_checked": 0,
+                    "violations": 0,
+                    "source": "pdf_estimate",
+                    "pdf_unmeasured": pdf_unmeasured,
+                    "pdf_non_prose_skipped": pdf_non_prose,
+                },
+                note=(
+                    "В PDF отступ измеряется как сдвиг первой строки относительно "
+                    "второй; для однострочных абзацев измерение недоступно"
+                ),
+            ),
+        )
+
+    checked_count = checked if pdf_only else len(targets)
     assessment = _counted_assessment(
         rule,
         violations,
-        len(targets),
+        checked_count,
         expected_text=rule.message,
-        confidence="high",
+        confidence="medium" if pdf_only else "high",
         empty_observed="в области действия правила нет абзацев",
         details={
             "scope": rule.target.scope,
-            "tolerance_mm": rule.params.tolerance_mm,
+            "tolerance_mm": tolerance_mm,
             "definition_list_paragraphs": len(definition_list_ids),
+            "pdf_unmeasured": pdf_unmeasured if pdf_only else 0,
+            "pdf_non_prose_skipped": pdf_non_prose if pdf_only else 0,
+            "source": "pdf_estimate" if pdf_only else "docx_properties",
         },
     )
-    return violations, len(targets), assessment
+    return violations, checked_count, assessment
 
 
 def _pdf_line_count(paragraph: ParagraphBlock) -> Optional[int]:

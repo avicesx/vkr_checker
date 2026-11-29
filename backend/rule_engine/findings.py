@@ -9,15 +9,27 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from .rules import RuleCode, Strictness
 
 
 CheckStatus = Literal["pass", "fail", "not_assessed"]
 Confidence = Literal["high", "medium", "low"]
+
+Evidence = Literal["exact", "measured"]
+"""Достоверность нарушения: явная разметка DOCX или измерение по PDF."""
+
+EvidenceSource = Literal["exact", "measured", "none"]
+"""Достоверность проверки: к нарушениям добавляется ``none`` (данных нет)."""
+
+FindingKind = Literal["error", "warning", "advice"]
+"""Тип нарушения: ошибка, предупреждение или совет."""
+
+FindingType = Literal["error", "warning", "advice", "unchecked"]
+"""Тип находки: к kind добавляется ``unchecked`` для непроверенных правил."""
 
 
 class DocumentRef(BaseModel):
@@ -65,6 +77,14 @@ class Violation(BaseModel):
     severity: Strictness
     message: str
     quote: Optional[str] = None
+    evidence: Evidence = Field(
+        default="exact",
+        description=(
+            "Достоверность: exact — явная разметка DOCX, measured — измерение "
+            "или реконструкция по PDF. Движок проставляет значение по матрице "
+            "FINDING_TIERS"
+        ),
+    )
 
     location: ViolationLocation
     expected: Dict[str, Any] = Field(default_factory=dict, description="Ожидаемые значения полей")
@@ -81,6 +101,21 @@ class Violation(BaseModel):
         description="Насколько проверка надежна: high — точные данные, low — оценка по косвенным признакам",
     )
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def kind(self) -> FindingKind:
+        """Тип находки: error, warning или advice.
+
+        Вычисляется из ``severity`` и ``evidence`` по правилам матрицы
+        FINDING_TIERS: подтвержденное разметкой нарушение уровня error — это
+        ошибка, любое измеренное отклонение — предупреждение, info — совет.
+        Поле попадает в JSON отчета, но не хранится в модели: оно всегда
+        согласовано с severity и evidence.
+        """
+        from .verification import violation_kind
+
+        return cast(FindingKind, violation_kind(self.severity, self.evidence))
+
 
 class RuleAssessment(BaseModel):
     """Результат проверки, который не всегда выражается нарушением.
@@ -96,6 +131,13 @@ class RuleAssessment(BaseModel):
     rule_id: str = Field(description="Идентификатор правила")
     code: RuleCode
     status: CheckStatus = Field(description="pass, fail или not_assessed")
+    evidence: EvidenceSource = Field(
+        default="none",
+        description=(
+            "Откуда известен результат: exact — явная разметка DOCX, measured — "
+            "измерение по PDF, none — данных не хватило (not_assessed)"
+        ),
+    )
     expected_text: str = Field(default="", description="Ожидание словами")
     observed_text: str = Field(default="", description="Факт или причина, почему проверка не выполнена")
     confidence: Confidence = Field(

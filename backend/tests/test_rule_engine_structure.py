@@ -468,8 +468,8 @@ def test_page_break_not_assessed_without_explicit_breaks() -> None:
     assert "явных разрывов страницы" in assessment.observed_text
 
 
-def test_page_break_uses_exact_pdf_pages_without_rendered_breaks() -> None:
-    """В PDF страницы точные, поэтому явный разрыв не обязателен."""
+def test_pdf_page_break_is_not_assessed_even_with_exact_pages() -> None:
+    """В PDF точные страницы не заменяют намеренный разрыв: not_assessed."""
     engine, rule = _engine_with_params("heading_page_break", require_page_break=True)
     document = _make_document(
         blocks=[
@@ -485,9 +485,11 @@ def test_page_break_uses_exact_pdf_pages_without_rendered_breaks() -> None:
     report = engine.check(document)
     assessment = _assessment(report, rule.rule_id)
 
-    assert [violation.location.block_id for violation in report.violations] == ["h_1"]
-    assert report.violations[0].location.page_start_est == report.violations[0].found["start_page"]
-    assert assessment.status == "fail"
+    assert report.violations == []
+    assert assessment.status == "not_assessed"
+    assert assessment.evidence == "none"
+    assert "не сохраняет" in assessment.observed_text
+    assert assessment.details["reason"] == "pdf_page_break_not_preserved"
 
 
 

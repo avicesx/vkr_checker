@@ -370,6 +370,7 @@ def _check_table_layout_rule(
         "tables": len(tables),
         "cells_checked": cells_checked,
         "width_checked": expected.require_full_text_width,
+        "borders_measured": not (pdf_only and borders_not_measured),
         "borders_not_measured": len(borders_not_measured),
         "alignment_checked": alignment_checked,
         "alignment_not_set": alignment_not_set,
@@ -377,36 +378,25 @@ def _check_table_layout_rule(
         "number_column_checked": number_column_checked,
         "fill_checked": fill_checked,
     }
-    if (
-        not violations
-        and expected.require_all_sides_borders
-        and borders_not_measured
-        and len(borders_not_measured) == len(tables)
-    ):
-        return (
-            [],
-            len(tables),
-            _build_assessment(
-                rule,
-                "not_assessed",
-                expected_text=expected_text,
-                observed_text=(
-                    "рамки таблиц на PDF не измерены: границы видны как линии "
-                    "страницы, а не как свойства таблицы — нужен DOCX-режим или "
-                    "ручная проверка"
-                ),
-                confidence="low",
-                details=details,
-            ),
+    # В PDF рамки не измеряются, но ширина таблицы измеряется и оценивается.
+    # Сворачивать все правило в not_assessed нельзя: это скрыло бы проверку
+    # ширины. Непроверенная часть (рамки) уходит в note и details.
+    note = None
+    if pdf_only and borders_not_measured:
+        note = (
+            "Рамки таблиц в PDF не измеряются: PyMuPDF не отдает линии как "
+            "свойства таблицы. Проверьте рамки визуально; ширина таблицы "
+            "проверена по геометрии"
         )
     assessment = _counted_assessment(
         rule,
         violations,
         len(tables),
         expected_text=expected_text,
-        confidence="high",
+        confidence="high" if not pdf_only else "medium",
         empty_observed="в документе нет таблиц",
         details=details,
+        note=note,
     )
     return violations, len(tables), assessment
 

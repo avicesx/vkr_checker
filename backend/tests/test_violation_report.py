@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
@@ -14,6 +15,7 @@ from parser.core.schema import (
     ParsedDocxDocument,
     ThemeData,
     TrackChangeArtifact,
+    VisualObject,
 )
 from rule_engine.findings import (
     DocumentRef,
@@ -23,6 +25,7 @@ from rule_engine.findings import (
     ViolationLocation as RuleViolationLocation,
     build_summary,
 )
+from rule_engine.verification import unchecked_hint
 from violation_reports import (
     ReportCategory,
     ReportSeverity,
@@ -107,6 +110,7 @@ def _rule_violation(
     found: dict[str, int] | None = None,
     occurrences: int = 1,
     severity: str = "error",
+    evidence: str = "exact",
 ) -> RuleViolation:
     """создаёт нарушение движка с адресом для проверки отчёта"""
     return RuleViolation(
@@ -114,6 +118,7 @@ def _rule_violation(
         rule_id=rule_id,
         code=code,
         severity=severity,
+        evidence=evidence,
         message=message,
         location=RuleViolationLocation(
             block_id=block_id,
@@ -147,7 +152,7 @@ def _rule_report(
         summary=build_summary(violation_list, rules_applied=0, objects_checked=0),
         violations=violation_list,
         assessments=list(assessments),
-        passed=not any(item.severity == "error" for item in violation_list),
+        passed=not any(item.kind == "error" for item in violation_list),
     )
 
 
@@ -262,8 +267,11 @@ def test_report_serializes_to_json_and_renders_markdown() -> None:
     assert json_report["groups"][0]["violations"][0]["location"]["page_start"] == 4
     assert "# Отчёт о нарушениях: sample-thesis.docx" in markdown_report
     assert "## Артефакты рецензирования" in markdown_report
-    assert "- Место: стр. 4, блок `p-12`" in markdown_report
+    assert "#### Нарушение 1" in markdown_report
+    assert "- Место: стр. 4" in markdown_report
+    assert "- Описание:" in markdown_report
     assert "- Рекомендация:" in markdown_report
+    assert "- Технически: замечание парсера" in markdown_report
     assert "- Покрытие правил: проверено — 0" in markdown_report
 
 
@@ -512,9 +520,9 @@ def test_every_engine_violation_becomes_one_addressed_entry() -> None:
     assert bibliography.location.text_excerpt == "Иванов И. И. ..."
 
     markdown_report = report.to_markdown()
-    assert "font_body_text:p-12" in markdown_report
-    assert "стр. 5, блок `p-13`" in markdown_report
-    assert "секция 0" in markdown_report
+    assert "правило `font_body_text`, блок `p-12`" in markdown_report
+    assert "стр. 5, «Второй абзац.»" in markdown_report
+    assert "раздел документа" in markdown_report
     assert "- Покрытие правил: проверено — 0" in markdown_report
 
 
@@ -565,10 +573,14 @@ def test_repeated_rule_violations_are_grouped_without_losing_addresses() -> None
     assert grouped_payload["count"] == 12
 
     markdown_report = report.to_markdown()
-    assert markdown_report.count("### [MEDIUM] alignment_table_cells") == 1
-    assert "alignment_table_cells — 12 нарушений (таблицы 1–2)" in markdown_report
-    assert "tbl_0001_r0_c0_p0 (стр. 6): «Ячейка 1-0»" in markdown_report
+    assert markdown_report.count("#### Нарушение 1") == 1
+    assert "12 нарушений (таблицы 1–2)" in markdown_report
+    assert "стр. 6, «Ячейка 1-0»" in markdown_report
     assert "и ещё 2" in markdown_report
+    assert (
+        "- Технически: правило `alignment_table_cells`, блоки "
+        "`tbl_0001_r0_c0_p0`, `tbl_0001_r0_c1_p0`"
+    ) in markdown_report
 
 
 def test_grouped_microtypography_keeps_subtype_totals_and_span_examples() -> None:
@@ -665,12 +677,12 @@ def test_grouped_microtypography_keeps_subtype_totals_and_span_examples() -> Non
 
     markdown_report = report.to_markdown()
     assert (
-        "microtypography_prose — 4 нарушений "
+        "4 нарушения "
         "(кавычки 2, тире 4, лишние пробелы 1)"
     ) in markdown_report
-    assert "p-1 (стр. 2): «фрагмент кавычек»" in markdown_report
-    assert "p-2 (стр. 2): «фрагмент тире»" in markdown_report
-    assert "p-3 (стр. 3): «фрагмент пробелов»" in markdown_report
+    assert "стр. 2, «фрагмент кавычек»" in markdown_report
+    assert "стр. 2, «фрагмент тире»" in markdown_report
+    assert "стр. 3, «фрагмент пробелов»" in markdown_report
     assert "… и ещё 1" in markdown_report
     assert "Начало абзаца" not in markdown_report
     assert report.summary.total_violations == 4
@@ -705,7 +717,10 @@ def test_small_groups_stay_as_separate_entries() -> None:
         violation.violation_id for violation in engine_violations
     }
     assert report.summary.total_violations == 3
-    assert report.to_markdown().count("### [LOW] indent_first_line:") == 3
+    markdown = report.to_markdown()
+    assert markdown.count("#### Нарушение ") == 3
+    assert markdown.count("правило `indent_first_line`") == 3
+    assert "блок `p-0`" in markdown
 
 
 def test_grouping_keeps_summary_equal_to_engine_and_parser_totals() -> None:
@@ -747,4 +762,497 @@ def test_grouping_keeps_summary_equal_to_engine_and_parser_totals() -> None:
     )
     assert font_group.count == 6
     assert len(font_group.locations) == 6
-    assert "font_body_text — 6 нарушений" in report.to_markdown()
+    markdown = report.to_markdown()
+    assert "6 нарушений" in markdown
+    assert "правило `font_body_text`" in markdown
+
+
+def _pdf_document() -> ParsedDocxDocument:
+    """создаёт PDF-документ без аномалий парсера для проверки тиров"""
+    document = _sample_parser_result()
+    document.anomalies = DocumentAnomalies()
+    document.parse_mode = "pdf_only"
+    return document
+
+
+def _tiered_report() -> ViolationReport:
+    """собирает отчёт с ошибкой, предупреждением, советом и двумя unchecked"""
+    violations = [
+        _rule_violation("font_body_text", "font", evidence="exact"),
+        _rule_violation(
+            "indent_first_line",
+            "indent",
+            address="p-13",
+            page_start_est=5,
+            evidence="measured",
+        ),
+        _rule_violation(
+            "page_number_position",
+            "page_number_position",
+            address="page:1",
+            block_id="p-12",
+            page_start_est=1,
+            severity="info",
+            evidence="exact",
+        ),
+    ]
+    assessments = [
+        _assessment("font_body_text", "font", "pass"),
+        _assessment("widow_control_body", "widow_control", "not_assessed"),
+        _assessment("table_layout_borders", "table_layout", "not_assessed"),
+    ]
+    return build_violation_report(
+        _pdf_document(),
+        _rule_report(violations, assessments),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+
+
+def test_coverage_has_four_finding_kinds_and_unchecked_breakdown() -> None:
+    """покрытие считает ошибки, предупреждения, советы и непроверенное отдельно"""
+    report = _tiered_report()
+    coverage = report.coverage
+
+    assert coverage.errors == 1
+    assert coverage.warnings == 1
+    assert coverage.advice == 1
+    assert coverage.unchecked == 2
+    assert coverage.errors + coverage.warnings + coverage.advice == (
+        report.summary.total_violations
+    )
+    assert coverage.parse_mode == "pdf_only"
+
+    reasons = {rule.rule_id: rule.reason_kind for rule in coverage.unchecked_rules}
+    assert reasons == {
+        "widow_control_body": "format_limit",
+        "table_layout_borders": "no_objects",
+    }
+
+
+def test_unchecked_rules_use_human_reasons_and_stay_out_of_violations() -> None:
+    """непроверенные правила не попадают в нарушения и получают человеческую причину"""
+    report = _tiered_report()
+    coverage = report.coverage
+
+    unchecked_ids = {rule.rule_id for rule in coverage.unchecked_rules}
+    violation_ids = {
+        violation.rule_id
+        for group in report.groups
+        for violation in group.violations
+    }
+    assert unchecked_ids.isdisjoint(violation_ids)
+
+    widow = next(
+        rule for rule in coverage.unchecked_rules if rule.rule_id == "widow_control_body"
+    )
+    assert widow.reason == unchecked_hint("widow_control_body", "pdf_only").manual_check
+    assert "PDF" in widow.reason
+    assert not widow.reason.startswith("Не проверено автоматически:")
+
+    table = next(
+        rule for rule in coverage.unchecked_rules if rule.rule_id == "table_layout_borders"
+    )
+    assert table.reason
+    assert "Не проверено" not in table.reason
+
+
+def test_markdown_has_four_kind_sections_and_pdf_guidance() -> None:
+    """markdown содержит четыре раздела и подсказки по PDF и пустым объектам"""
+    markdown = _tiered_report().to_markdown()
+
+    headings = [
+        "## Нарушения",
+        "## Предупреждения",
+        "## Советы",
+        "## Не проверено",
+    ]
+    positions = [markdown.index(heading) for heading in headings]
+    assert positions == sorted(positions)
+    assert markdown.count("## Нарушения") == 1
+
+    assert "- Всего нарушений: 3 — движок правил: 3, замечания парсера: 0" in markdown
+    assert "- Типы замечаний: ошибки — 1, предупреждения — 1, советы — 1" in markdown
+    assert "- Не проверено автоматически: 2 правила (2 вида требований)" in markdown
+    assert "Не оценены:" not in markdown
+    assert (
+        "В PDF нельзя проверить следующие пункты — загрузите DOCX для полной "
+        "проверки или проверьте вручную: 1) висячие строки."
+    ) in markdown
+    assert (
+        "В документе нет объектов для проверки — проверьте вручную: "
+        "1) рамки таблиц."
+    ) in markdown
+    assert "1) висячие строки" in markdown
+    assert "1) рамки таблиц" in markdown
+
+
+def test_markdown_unchecked_guidance_lists_each_point_once() -> None:
+    """подсказки «не проверено» не перечисляют одни и те же пункты дважды"""
+    markdown = _tiered_report().to_markdown()
+    lines = markdown.splitlines()
+
+    format_line = next(
+        line for line in lines if line.startswith("В PDF нельзя проверить")
+    )
+    table_line = next(
+        line
+        for line in lines
+        if line.startswith("В документе нет объектов для проверки")
+    )
+
+    assert format_line.count("висячие строки") == 1
+    assert table_line.count("рамки таблиц") == 1
+    assert "В PDF нельзя проверить: висячие строки" not in markdown
+    assert "В документе нет объектов для проверки: рамки таблиц" not in markdown
+
+
+def _unchecked_report(document: ParsedDocxDocument, rule_ids: list[str]) -> ViolationReport:
+    """собирает отчёт, где все правила получили статус not_assessed"""
+    codes = {
+        "microtypography_prose": "microtypography",
+        "heading_page_break": "heading_page_break",
+        "bibliography_format_electronic": "bibliography_format",
+        "inline_reference_format_author": "inline_reference_format",
+        "font_table_cells": "font",
+        "font_table_min": "font",
+        "font": "font",
+        "page_number_position": "page_number_position",
+        "source_label": "source_label",
+    }
+    return build_violation_report(
+        document,
+        _rule_report(
+            [],
+            [
+                _assessment(rule_id, codes[rule_id], "not_assessed")
+                for rule_id in rule_ids
+            ],
+        ),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+
+
+RAW_RULE_TOKEN = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+"
+    r"(?![A-Za-zА-Яа-яЁё0-9_])"
+)
+
+
+def test_unchecked_list_uses_human_labels_instead_of_rule_ids() -> None:
+    """в готовом списке «не проверено» нет технических кодов правил"""
+    rule_ids = [
+        "microtypography_prose",
+        "heading_page_break",
+        "bibliography_format_electronic",
+        "inline_reference_format_author",
+        "font_table_cells",
+    ]
+    pdf_report = _unchecked_report(_pdf_document(), rule_ids)
+    docx_rule_ids = [
+        "page_number_position",
+        "source_label",
+        "bibliography_format_electronic",
+        "inline_reference_format_author",
+        "font_table_cells",
+    ]
+    docx_report = _unchecked_report(_sample_parser_result(), docx_rule_ids)
+
+    for report in (pdf_report, docx_report):
+        markdown = report.to_markdown()
+        guidance = [
+            line
+            for line in markdown.splitlines()
+            if line.startswith(
+                (
+                    "В PDF нельзя проверить",
+                    "В выбранном формате нельзя проверить",
+                    "В документе нет объектов для проверки",
+                )
+            )
+        ]
+        assert guidance
+        for line in guidance:
+            assert RAW_RULE_TOKEN.search(line) is None, line
+
+    assert "оформление библиографии" in pdf_report.to_markdown()
+    assert "внутритекстовые ссылки" in pdf_report.to_markdown()
+
+
+def test_unchecked_header_counts_rules_and_distinct_kinds() -> None:
+    """шапка называет число правил и число видов требований без противоречия"""
+    report = _unchecked_report(
+        _sample_parser_result(),
+        ["font_table_cells", "font_table_min"],
+    )
+
+    markdown = report.to_markdown()
+    assert (
+        "- Не проверено автоматически: 2 правила (1 вид требований)" in markdown
+    )
+    assert "Не проверено автоматически: 2 правила (1 вид требований)." in markdown
+    assert "1) шрифт в таблицах." in markdown
+    assert "Не оценены:" not in markdown
+
+    fallback = _unchecked_report(_sample_parser_result(), ["font"]).to_markdown()
+    detail = next(
+        line
+        for line in fallback.splitlines()
+        if line.startswith("- правило `font`")
+    )
+    assert detail.startswith("- правило `font` — ")
+    assert "объекты для этого требования не найдены" in detail
+    assert "Подробно:" not in fallback
+    assert fallback.count("- правило `font`") == 1
+
+
+def test_unknown_unchecked_rule_reports_matrix_gap_explicitly() -> None:
+    """правило вне матрицы получает явную причину, а не штатное объяснение"""
+    unknown = RuleAssessment.model_construct(
+        rule_id="mystery_rule",
+        code="mystery_code",
+        status="not_assessed",
+        expected_text="требование методички",
+        observed_text="фактическое оформление",
+        confidence="medium",
+        evidence="none",
+        details={},
+        note=None,
+    )
+    report = build_violation_report(
+        _sample_parser_result(),
+        _rule_report([], [unknown]),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+    rule = report.coverage.unchecked_rules[0]
+
+    assert rule.reason_kind == "no_objects"
+    assert rule.reason == (
+        "причина не описана в матрице достоверности — проверьте требование "
+        "вручную"
+    )
+    assert "mystery" not in rule.reason
+    assert "причина не описана в матрице достоверности" in report.to_markdown()
+
+
+def test_header_totals_reconcile_engine_and_parser_findings() -> None:
+    """итог в шапке объясняет разницу между движком правил и парсером"""
+    report = build_violation_report(
+        _sample_parser_result(),
+        _rule_report(
+            [_rule_violation("font_body_text", "font", severity="error")],
+            [_assessment("font_body_text", "font", "fail")],
+        ),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+    coverage = report.coverage
+
+    assert report.summary.total_violations == 4
+    assert coverage.rule_findings == 1
+    assert coverage.parser_findings == 3
+    assert coverage.errors + coverage.warnings + coverage.advice == (
+        coverage.rule_findings
+    )
+    assert (
+        coverage.rule_findings + coverage.parser_findings
+        == report.summary.total_violations
+    )
+
+    markdown = report.to_markdown()
+    assert "- Всего нарушений: 4 — движок правил: 1, замечания парсера: 3" in markdown
+    assert "- Типы замечаний: ошибки — 1, предупреждения — 0, советы — 0" in markdown
+
+
+def test_coverage_keeps_legacy_fields_and_schema_version() -> None:
+    """схема 2.0 сохраняет старые поля покрытия для обратной совместимости"""
+    report = _tiered_report()
+    payload = report.model_dump(mode="json")
+
+    assert payload["schema_version"] == "2.0"
+    legacy = payload["coverage"]
+    for field in ("failed", "not_assessed", "not_assessed_rules"):
+        assert field in legacy
+    for field in ("errors", "warnings", "advice", "unchecked", "unchecked_rules"):
+        assert field in legacy
+    for field in ("rule_findings", "parser_findings"):
+        assert field in legacy
+
+    coverage = report.coverage
+    assert coverage.rules_assessed == 3
+    assert coverage.passed == 1
+    assert coverage.failed == 0
+    assert coverage.not_assessed == coverage.unchecked == 2
+    assert {rule.rule_id for rule in coverage.not_assessed_rules} == {
+        "widow_control_body",
+        "table_layout_borders",
+    }
+
+
+def test_groups_are_split_by_kind() -> None:
+    """группы отчёта разделены по типу замечания, а не смешаны"""
+    report = _tiered_report()
+    by_kind: dict[str, set[str]] = {}
+    for group in report.groups:
+        by_kind.setdefault(group.kind, set()).add(group.category)
+
+    assert set(by_kind) == {"error", "warning", "advice"}
+    assert len(report.groups) == 3
+
+
+def test_visible_finding_text_hides_technical_ids() -> None:
+    """заголовки и «Место» говорят по-человечески, коды уходят в «Технически»"""
+    document = _sample_parser_result()
+    document.anomalies = DocumentAnomalies()
+    violations = [
+        _rule_violation(
+            "indent_first_line",
+            "indent",
+            address="p-12",
+            block_id="p-12",
+            page_start_est=4,
+            snippet="Первый абзац.",
+        ),
+        _rule_violation(
+            "indent_first_line",
+            "indent",
+            address="p-13",
+            block_id="p-13",
+            page_start_est=5,
+            snippet="Второй абзац.",
+        ),
+        _rule_violation(
+            "font_body_text",
+            "font",
+            address="p-14",
+            block_id="p-14",
+            page_start_est=6,
+            evidence="measured",
+        ),
+    ]
+    report = build_violation_report(
+        document,
+        _rule_report(violations),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+    markdown = report.to_markdown()
+    lines = markdown.splitlines()
+
+    headings = [line for line in lines if line.startswith("#### Нарушение")]
+    assert headings == [
+        "#### Нарушение 1",
+        "#### Нарушение 2",
+        "#### Нарушение 1",
+    ]
+
+    header = markdown.split("## Нарушения")[0]
+    assert RAW_RULE_TOKEN.search(header) is None, header
+    for line in lines:
+        if line.startswith(
+            ("#### ", "- Место:", "- Описание:", "- Рекомендация:", "- Критичность:")
+        ):
+            assert RAW_RULE_TOKEN.search(line) is None, line
+        if line.startswith("- Место:"):
+            assert "блок" not in line and "`" not in line
+
+    technical = [line for line in lines if line.startswith("- Технически:")]
+    assert len(technical) == 3
+    assert technical[0] == "- Технически: правило `indent_first_line`, блок `p-12`"
+    assert technical[1] == "- Технически: правило `indent_first_line`, блок `p-13`"
+    assert technical[2] == "- Технически: правило `font_body_text`, блок `p-14`"
+
+
+def test_visual_objects_get_human_labels_and_technical_ids() -> None:
+    """видимые места называют объект по-человечески, vis_id остаётся в «Технически»"""
+    document = _sample_parser_result()
+    document.anomalies = DocumentAnomalies(
+        uncaptioned_visual_ids=["vis_0001", "vis_0002", "vis_0003", "vis_0004"]
+    )
+    document.visuals = {
+        "vis_0001": VisualObject(
+            visual_id="vis_0001",
+            parent_block_id="p-12",
+            section_idx=0,
+            page_est=4,
+            visual_kind="raster_image",
+            placement="inline",
+            width_mm=90.0,
+            height_mm=60.0,
+        ),
+        "vis_0002": VisualObject(
+            visual_id="vis_0002",
+            parent_block_id="p-13",
+            section_idx=0,
+            page_est=5,
+            visual_kind="chart",
+            placement="inline",
+            width_mm=90.0,
+            height_mm=60.0,
+        ),
+        "vis_0003": VisualObject(
+            visual_id="vis_0003",
+            parent_block_id="p-14",
+            section_idx=1,
+            page_est=6,
+            visual_kind="ole_object",
+            placement="inline",
+            width_mm=90.0,
+            height_mm=60.0,
+        ),
+        "vis_0004": VisualObject(
+            visual_id="vis_0004",
+            parent_block_id="p-15",
+            section_idx=1,
+            page_est=7,
+            visual_kind="chart",
+            placement="inline",
+            width_mm=90.0,
+            height_mm=60.0,
+        ),
+    }
+    document.cross_ref_index.figures.append(
+        NumberedCaptionEntity(
+            entity_id="figure:3",
+            entity_type="figure",
+            target_object_id="vis_0002",
+            caption_block_id="p-13",
+            page_est=5,
+            prefix_word="Рисунок",
+            number_str="3",
+            numbering_scheme="continuous_arabic",
+            title_text="Схема процесса",
+        )
+    )
+
+    markdown = build_violation_report(document).to_markdown()
+    lines = markdown.splitlines()
+
+    location_lines = [line for line in lines if line.startswith("- Место:")]
+    assert location_lines == [
+        "- Место: стр. 4, «рисунок без подписи»",
+        "- Место: стр. 5, «рисунок 3»",
+        "- Место: стр. 6, «объект без подписи»",
+        "- Место: стр. 7, «диаграмма без подписи»",
+    ]
+    for line in lines:
+        if line.startswith(("#### ", "- Место:", "- Описание:", "- Рекомендация:")):
+            assert RAW_RULE_TOKEN.search(line) is None, line
+            assert "vis_" not in line, line
+
+    technical = [line for line in lines if line.startswith("- Технически:")]
+    assert technical == [
+        (
+            "- Технически: замечание парсера `uncaptioned-visual`, "
+            "блок `p-12`, объект `vis_0001`"
+        ),
+        (
+            "- Технически: замечание парсера `uncaptioned-visual`, "
+            "блок `p-13`, объект `vis_0002`"
+        ),
+        (
+            "- Технически: замечание парсера `uncaptioned-visual`, "
+            "блок `p-14`, объект `vis_0003`"
+        ),
+        (
+            "- Технически: замечание парсера `uncaptioned-visual`, "
+            "блок `p-15`, объект `vis_0004`"
+        ),
+    ]
