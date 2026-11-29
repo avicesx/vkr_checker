@@ -45,6 +45,25 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://vkr_checker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/vkr_checker_db
+      UPLOAD_STORAGE_DIR: /app/data/uploads
+      POLL_INTERVAL: ${POLL_INTERVAL:-2}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      PROCESSING_TIMEOUT: ${PROCESSING_TIMEOUT:-600}
+    volumes:
+      - uploads_data:/app/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 30s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   uploads_data:
