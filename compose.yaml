@@ -56,10 +56,14 @@ services:
       POLL_INTERVAL: ${POLL_INTERVAL:-2}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
       PROCESSING_TIMEOUT: ${PROCESSING_TIMEOUT:-600}
+      CHECK_TIMEOUT: ${CHECK_TIMEOUT:-300}
+      ARTIFACT_DIR: ${ARTIFACT_DIR:-/app/data/uploads/results}
     volumes:
       - uploads_data:/app/data/uploads
     depends_on:
       db:
+        condition: service_healthy
+      api:
         condition: service_healthy
     stop_grace_period: 30s
     restart: unless-stopped

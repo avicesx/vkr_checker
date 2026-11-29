@@ -18,6 +18,8 @@ export UPLOAD_STORAGE_DIR='./data/uploads'
 export POLL_INTERVAL=2
 export WORKER_CONCURRENCY=1
 export PROCESSING_TIMEOUT=600
+export CHECK_TIMEOUT=300
+export ARTIFACT_DIR='./data/uploads/results'
 python -m app.worker
 ```
 
@@ -34,6 +36,17 @@ python -m app.worker
 | `POLL_INTERVAL` | `2` | Пауза между опросами очереди, секунды |
 | `WORKER_CONCURRENCY` | `1` | Число потоков-обработчиков в процессе |
 | `PROCESSING_TIMEOUT` | `600` | Через сколько секунд зависшая задача возвращается в очередь |
+| `CHECK_TIMEOUT` | `300` | Ориентир для предупреждения о долгой проверке, секунды |
+| `ARTIFACT_DIR` | `<UPLOAD_STORAGE_DIR>/results` | Каталог отчёта и размеченного документа |
+
+Воркер вызывает `services.check_pipeline.run_check`: пайплайн сам обновляет
+стадию, пишет находки и терминальный статус. Если пайплайн сообщает об ошибке
+документа, задача становится `failed` с кодом из результата; если пайплайн
+бросает исключение, воркер пишет `failed` с `error_code` из исключения.
+`CHECK_TIMEOUT` не прерывает уже начатую проверку, а отмечает в логе
+превышение ориентира. `ARTIFACT_DIR` должен указывать на
+`<UPLOAD_STORAGE_DIR>/results`, потому что API отдаёт артефакты относительно
+корня хранилища.
 
 Воркер пишет в лог `check_id`, стадию и длительность обработки. По `SIGTERM`
 и `SIGINT` он перестаёт брать новые задачи, дожидается текущих и завершается с
@@ -42,7 +55,8 @@ python -m app.worker
 ### В Docker Compose
 
 Сервис `worker` собирается из того же образа, что и API, и использует общий том
-`uploads_data`:
+`uploads_data`. Он стартует после готовности API, потому что схема БД
+обновляется миграциями при запуске API:
 
 ```bash
 docker compose up --build

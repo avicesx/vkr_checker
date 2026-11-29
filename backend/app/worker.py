@@ -7,9 +7,11 @@
 а тесты подставляют свою функцию через аргумент ``runner``.
 
 Переменные окружения: ``DATABASE_URL`` (обязательна), ``UPLOAD_STORAGE_DIR``
-(корень хранилища, по умолчанию ``data/checks``), ``POLL_INTERVAL``
-(секунды, по умолчанию 2), ``PROCESSING_TIMEOUT`` (секунды, по умолчанию 600)
-и ``WORKER_CONCURRENCY`` (число потоков, по умолчанию 1).
+(корень хранилища, по умолчанию ``data/checks``), ``ARTIFACT_DIR`` (каталог
+результатов, по умолчанию ``<UPLOAD_STORAGE_DIR>/results``), ``POLL_INTERVAL``
+(секунды, по умолчанию 2), ``PROCESSING_TIMEOUT`` (секунды, по умолчанию 600),
+``CHECK_TIMEOUT`` (секунды, по умолчанию 300) и ``WORKER_CONCURRENCY``
+(число потоков, по умолчанию 1).
 """
 
 from __future__ import annotations
@@ -35,7 +37,9 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_PROCESSING_TIMEOUT = 600.0
+DEFAULT_CHECK_TIMEOUT = 300.0
 DEFAULT_CONCURRENCY = 1
+DEFAULT_ARTIFACT_SUBDIR = "results"
 
 #: Поля, которые воркер переносит из результата пайплайна в запись проверки.
 COMPLETION_FIELDS = (
@@ -107,6 +111,29 @@ def failure_details(exc: BaseException) -> tuple[str, str]:
     return str(code), str(message)
 
 
+def _artifact_location(
+    storage_dir: Path | None, artifact_dir: str | Path | None
+) -> Path | None:
+    """Проверяет каталог результатов, который ждёт API.
+
+    Пайплайн всегда пишет артефакты в ``<storage_dir>/results``, а API ищет их
+    относительно корня хранилища. Поэтому ``ARTIFACT_DIR`` может уточнять путь,
+    но не может увести результаты из этого каталога.
+    """
+    if storage_dir is None:
+        return Path(artifact_dir).expanduser() if artifact_dir is not None else None
+    expected = (storage_dir / DEFAULT_ARTIFACT_SUBDIR).resolve()
+    if artifact_dir is None:
+        return expected
+    candidate = Path(artifact_dir).expanduser().resolve()
+    if candidate != expected:
+        raise ValueError(
+            "artifact_dir должен совпадать с <UPLOAD_STORAGE_DIR>/results, "
+            f"получено {candidate}"
+        )
+    return candidate
+
+
 class CheckWorker:
     """Опрашивает очередь проверок и доводит задачи до терминального статуса."""
 
@@ -116,20 +143,25 @@ class CheckWorker:
         *,
         runner: Runner | None = None,
         storage_dir: str | Path | None = None,
+        artifact_dir: str | Path | None = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         processing_timeout: float = DEFAULT_PROCESSING_TIMEOUT,
+        check_timeout: float = DEFAULT_CHECK_TIMEOUT,
         concurrency: int = DEFAULT_CONCURRENCY,
     ) -> None:
         if poll_interval <= 0:
             raise ValueError("poll_interval должен быть положительным")
         if processing_timeout <= 0:
             raise ValueError("processing_timeout должен быть положительным")
+        if check_timeout <= 0:
+            raise ValueError("check_timeout должен быть положительным")
         if concurrency < 1:
             raise ValueError("concurrency не может быть меньше 1")
         self.session_factory = session_factory
         self.storage_dir = (
             Path(storage_dir).expanduser() if storage_dir is not None else None
         )
+        self.artifact_dir = _artifact_location(self.storage_dir, artifact_dir)
         if runner is None:
             if self.storage_dir is None:
                 raise ValueError(
@@ -143,6 +175,7 @@ class CheckWorker:
             self.runner = runner
         self.poll_interval = float(poll_interval)
         self.processing_timeout = float(processing_timeout)
+        self.check_timeout = float(check_timeout)
         self.concurrency = int(concurrency)
         self._stop = threading.Event()
 
@@ -171,10 +204,13 @@ class CheckWorker:
     def run_forever(self) -> None:
         """Запускает потоки опроса и завершается по ``request_stop``."""
         LOGGER.info(
-            "worker started poll_interval=%s processing_timeout=%s concurrency=%s",
+            "worker started poll_interval=%s processing_timeout=%s "
+            "check_timeout=%s concurrency=%s artifact_dir=%s",
             self.poll_interval,
             self.processing_timeout,
+            self.check_timeout,
             self.concurrency,
+            self.artifact_dir,
         )
         threads = [
             threading.Thread(
@@ -240,27 +276,40 @@ class CheckWorker:
                 "check failed check_id=%s code=%s duration=%.3fs",
                 item.id,
                 code,
-                time.monotonic() - started,
+                self._duration(item.id, started),
             )
             self._persist_failure(item.id, code, message)
             return
 
         values = completion_fields(result)
         stage, changed = self._persist_completion(item.id, values)
+        duration = self._duration(item.id, started)
         if changed:
             LOGGER.info(
                 "check completed check_id=%s stage=%s duration=%.3fs",
                 item.id,
                 stage,
-                time.monotonic() - started,
+                duration,
             )
         else:
             LOGGER.info(
                 "check settled by pipeline check_id=%s stage=%s duration=%.3fs",
                 item.id,
                 stage,
-                time.monotonic() - started,
+                duration,
             )
+
+    def _duration(self, check_id: str, started: float) -> float:
+        """Возвращает длительность проверки и предупреждает о превышении лимита."""
+        duration = time.monotonic() - started
+        if duration > self.check_timeout:
+            LOGGER.warning(
+                "check exceeded CHECK_TIMEOUT check_id=%s duration=%.3fs timeout=%.1fs",
+                check_id,
+                duration,
+                self.check_timeout,
+            )
+        return duration
 
     def _persist_failure(self, check_id: str, code: str, message: str) -> None:
         try:
@@ -333,10 +382,12 @@ def build_worker() -> tuple[CheckWorker, Engine]:
     worker = CheckWorker(
         session_factory,
         storage_dir=storage_dir,
+        artifact_dir=os.environ.get("ARTIFACT_DIR") or None,
         poll_interval=_env_float("POLL_INTERVAL", DEFAULT_POLL_INTERVAL),
         processing_timeout=_env_float(
             "PROCESSING_TIMEOUT", DEFAULT_PROCESSING_TIMEOUT
         ),
+        check_timeout=_env_float("CHECK_TIMEOUT", DEFAULT_CHECK_TIMEOUT),
         concurrency=_env_int("WORKER_CONCURRENCY", DEFAULT_CONCURRENCY),
     )
     return worker, engine
