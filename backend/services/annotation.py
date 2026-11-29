@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable, Mapping, Optional, Tuple, Union
+from typing import Any, Iterable, Mapping, Optional, Tuple
 
 from annotation import annotate, unsupported_format_message
 from annotation.models import (
@@ -34,9 +34,9 @@ from annotation.models import (
     SummaryMode,
 )
 from parser.core.schema import ParsedDocument
-from rule_engine import DEFAULT_RULESET_PATH, RuleEngine, load_ruleset
-from rule_engine.rules import RuleSet, available_profiles, load_profile_ruleset
+from rule_engine import RuleEngine
 from services.document_parsing import parse_document
+from services.rulesets import RulesetSpec, resolve_ruleset
 
 __all__ = [
     "AnnotationError",
@@ -53,12 +53,6 @@ logger = logging.getLogger(__name__)
 
 #: Суффикс → режим разбора, которым фасад готовит документ по умолчанию.
 _PARSE_MODE_BY_SUFFIX = {".docx": "docx_only", ".pdf": "pdf_only"}
-
-#: Имена, которыми CLI и API обозначают базовый набор (не профиль вуза).
-_BASE_RULESET_ALIASES = frozenset({"base", "default", "vkr_test", "vkr_test_rules"})
-
-#: Что принимает ``ruleset=``: идентификатор профиля, путь к JSON или готовый набор.
-RulesetSpec = Union[str, Path, RuleSet]
 
 
 def annotate_document(
@@ -116,38 +110,6 @@ def annotate_document(
     # только список, PDF-писателю ещё и документ для геометрии подсветки.
     bundle = SimpleNamespace(document=document, violations=tuple(findings))
     return annotate(str(source), out_path, parsed=bundle, options=options)
-
-
-def resolve_ruleset(spec: Optional[RulesetSpec] = None) -> RuleSet:
-    """Загружает набор правил по имени профиля, псевдониму базы или пути.
-
-    :param spec: ``None``/``"base"``/``"default"`` — базовый набор; имя профиля
-        из ``available_profiles()``; путь к JSON-файлу; готовый ``RuleSet``.
-    :raises AnnotationError: имя неизвестно и файла по такому пути нет.
-    """
-    if spec is None:
-        return load_ruleset(DEFAULT_RULESET_PATH)
-    if isinstance(spec, RuleSet):
-        return spec
-
-    text = str(spec).strip()
-    if not text:
-        return load_ruleset(DEFAULT_RULESET_PATH)
-    alias = text.casefold()
-    if alias in _BASE_RULESET_ALIASES:
-        return load_ruleset(DEFAULT_RULESET_PATH)
-    profiles = available_profiles()
-    if alias in profiles:
-        return load_profile_ruleset(alias)
-
-    path = Path(text)
-    if path.is_file():
-        return load_ruleset(path)
-
-    known = ", ".join(("base", *profiles))
-    raise AnnotationError(
-        f"неизвестный набор правил {spec!r}; известны: {known} или путь к JSON-набору"
-    )
 
 
 def options_from_mapping(payload: Optional[Mapping[str, Any]]) -> AnnotationOptions:

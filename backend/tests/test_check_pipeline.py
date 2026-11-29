@@ -1,0 +1,440 @@
+"""Тесты сквозного пайплайна проверки: parse → rules → report → annotation.
+
+Каждый тест работает на отдельной временной базе, созданной рядом с
+TEST_DATABASE_URL, поэтому основная тестовая база не меняется. Числа сверяются
+с CLI ``manual_test/annotate.py`` на пяти реальных ВКР; если файлов нет, тест
+пропускается с явной причиной. Без TEST_DATABASE_URL пропускается весь модуль.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import ProgrammingError
+
+import services.check_pipeline as check_pipeline
+from annotation.models import AnnotationError
+from app.database import create_database_engine, create_session_factory
+from app.migrations import apply_migrations
+from app.models import Finding, UploadedCheck
+from services.check_pipeline import CheckPipelineError, run_check
+
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+
+pytestmark = pytest.mark.skipif(
+    not TEST_DATABASE_URL,
+    reason="Для тестов пайплайна задайте TEST_DATABASE_URL PostgreSQL",
+)
+
+MANUAL_TEST_DIR = Path(__file__).resolve().parent.parent / "manual_test"
+
+#: Пять ВКР из backend/manual_test: ключ → имя файла и режим разбора.
+DOCUMENTS = {
+    "doc3": ("3.docx", "docx_only"),
+    "bikchurkina": (
+        "2_Бикчуркина_Р_А_РИ_420933_Пояснительная_записка_ВКР.docx",
+        "docx_only",
+    ),
+    "butakov": (
+        "2_Бутаков_Н_С_РИ_420932_Пояснительная_записка_ВКР_1.docx",
+        "docx_only",
+    ),
+    "smolina": (
+        "2_Смолина_Е_П_РИ_420943_Пояснительная_записка_к_ВКР_1.pdf",
+        "pdf_only",
+    ),
+    "martemyanova": (
+        "Мартемьянова_Л_В_РИ_420931_Пояснительная_записка_ФИНАЛ_С_ПОДПИСЯМИ.pdf",
+        "pdf_only",
+    ),
+}
+
+#: Базовый набор 5.3.0 совпадает с CLI ``--ruleset base``.
+EXPECTED_BASE = {
+    "doc3": 648,
+    "bikchurkina": 306,
+    "butakov": 311,
+    # CLI на текущем коде даёт 39 (docs/RULESET_VERIFICATION.md: 39/39);
+    # число 40 в старом плане устарело вместе с профилем Смолиной 122.
+    "smolina": 39,
+    "martemyanova": 65,
+}
+
+#: Профиль УрГПУ 2.6.0 совпадает с CLI ``--ruleset urgpu``.
+EXPECTED_URGPU = {
+    "doc3": 804,
+    "bikchurkina": 479,
+    "butakov": 436,
+    "smolina": 123,
+    "martemyanova": 233,
+}
+
+BASE_RULESET_ID = "vkr-rule-engine-test"
+URGPU_RULESET_ID = "urgpu-vkr-profile"
+
+PIPELINE_CASES = [
+    pytest.param(key, "base", None, EXPECTED_BASE[key], BASE_RULESET_ID, id=f"{key}-base")
+    for key in DOCUMENTS
+] + [
+    pytest.param(key, "urgpu", "urgpu", EXPECTED_URGPU[key], URGPU_RULESET_ID, id=f"{key}-urgpu")
+    for key in DOCUMENTS
+]
+
+
+def _temporary_database_urls(base_url: str) -> tuple[str, str, str]:
+    """Возвращает URL временной базы, её имя и URL служебной базы postgres."""
+    url = make_url(base_url)
+    if not url.database:
+        pytest.skip("TEST_DATABASE_URL не содержит имени базы")
+    name = f"{url.database}_pipe_{uuid4().hex[:8]}"
+    if not re.fullmatch(r"[a-z0-9_]+", name):
+        pytest.skip("Имя базы из TEST_DATABASE_URL не подходит для временной")
+    temporary_url = url.set(database=name).render_as_string(hide_password=False)
+    admin_url = url.set(database="postgres").render_as_string(hide_password=False)
+    return temporary_url, name, admin_url
+
+
+@pytest.fixture(scope="module")
+def pipeline_db() -> tuple[Engine, object]:
+    """Одна временная база на модуль: миграции применяются один раз."""
+    temporary_url, name, admin_url = _temporary_database_urls(TEST_DATABASE_URL or "")
+    admin_engine = create_database_engine(admin_url).execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    engine: Engine | None = None
+    try:
+        try:
+            with admin_engine.connect() as connection:
+                connection.execute(text(f'CREATE DATABASE "{name}"'))
+        except ProgrammingError as exc:
+            pytest.skip(f"Нет прав на создание временной базы: {exc}")
+
+        engine = create_database_engine(temporary_url)
+        apply_migrations(engine)
+        yield engine, create_session_factory(engine)
+    finally:
+        if engine is not None:
+            engine.dispose()
+        with admin_engine.connect() as connection:
+            connection.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :name AND pid <> pg_backend_pid()"
+                ),
+                {"name": name},
+            )
+            connection.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
+        admin_engine.dispose()
+
+
+def _new_check(session_factory, storage_dir: Path, source: Path) -> str:
+    """Ставит в очередь проверку с файлом ``source``; методичка не используется."""
+    check_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    with session_factory.begin() as session:
+        session.add(
+            UploadedCheck(
+                id=check_id,
+                status="queued",
+                created_at=now,
+                queued_at=now,
+                thesis_filename=source.name[:255],
+                thesis_path=str(source),
+                guidelines_filename="metodichka.docx",
+                guidelines_path=str(storage_dir / "files" / "metodichka.docx"),
+            )
+        )
+    return check_id
+
+
+def _check_state(session_factory, check_id: str) -> SimpleNamespace:
+    with session_factory() as session:
+        check = session.get(UploadedCheck, check_id)
+        assert check is not None
+        return SimpleNamespace(
+            status=check.status,
+            stage=check.stage,
+            parse_mode=check.parse_mode,
+            ruleset_id=check.ruleset_id,
+            finished_at=check.finished_at,
+            report_path=check.report_path,
+            annotated_path=check.annotated_path,
+            total_findings=check.total_findings,
+            error_count=check.error_count,
+            warning_count=check.warning_count,
+            advice_count=check.advice_count,
+            unchecked_count=check.unchecked_count,
+            error_code=check.error_code,
+            error_message=check.error_message,
+        )
+
+
+def _findings(session_factory, check_id: str) -> list[Finding]:
+    with session_factory() as session:
+        return list(
+            session.scalars(
+                select(Finding)
+                .where(Finding.check_id == check_id)
+                .order_by(Finding.position)
+            )
+        )
+
+
+def _results_dir(storage_dir: Path, check_id: str) -> Path:
+    return storage_dir / "results" / check_id
+
+
+def _assert_no_artifacts(storage_dir: Path, check_id: str) -> None:
+    assert not _results_dir(storage_dir, check_id).exists()
+    staging = [
+        item
+        for item in (storage_dir / "results").iterdir()
+        if item.name.startswith(".")
+    ] if (storage_dir / "results").exists() else []
+    assert staging == []
+
+
+def _assert_artifacts(
+    storage_dir: Path,
+    result,
+    *,
+    expected_total: int,
+    parse_mode: str,
+) -> None:
+    results_dir = _results_dir(storage_dir, result.check_id)
+    suffix = ".docx" if parse_mode == "docx_only" else ".pdf"
+    assert result.report_path == f"results/{result.check_id}/report.json"
+    assert result.annotated_path == f"results/{result.check_id}/annotated{suffix}"
+    for artifact in ("report.json", "report.md", "run.log", f"annotated{suffix}"):
+        assert (results_dir / artifact).is_file(), artifact
+
+    payload = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+    coverage = payload["coverage"]
+    assert coverage["parse_mode"] == parse_mode
+    assert coverage["rule_findings"] == expected_total
+    assert coverage["errors"] + coverage["warnings"] + coverage["advice"] == expected_total
+
+    run_log = (results_dir / "run.log").read_text(encoding="utf-8")
+    assert f"check_id: {result.check_id}" in run_log
+    assert f"ruleset: {result.ruleset_id}" in run_log
+    assert "losses=0" in run_log
+
+
+@pytest.mark.parametrize(
+    ("key", "ruleset_name", "ruleset_arg", "expected_total", "expected_ruleset_id"),
+    PIPELINE_CASES,
+)
+def test_pipeline_counts_match_cli(
+    pipeline_db,
+    tmp_path: Path,
+    key: str,
+    ruleset_name: str,
+    ruleset_arg,
+    expected_total: int,
+    expected_ruleset_id: str,
+) -> None:
+    """Пайплайн повторяет счётчики CLI и заполняет finding без потерь."""
+    _engine, session_factory = pipeline_db
+    filename, parse_mode = DOCUMENTS[key]
+    source = MANUAL_TEST_DIR / filename
+    if not source.is_file():
+        pytest.skip(f"нет файла ВКР backend/manual_test/{filename}")
+    storage_dir = tmp_path / "storage"
+
+    check_id = _new_check(session_factory, storage_dir, source)
+    result = run_check(check_id, session_factory, storage_dir, ruleset=ruleset_arg)
+
+    assert result.status == "completed", result.error_message
+    assert result.error_code is None
+    assert result.parse_mode == parse_mode
+    assert result.ruleset_id == expected_ruleset_id
+    assert result.total_findings == expected_total
+    assert result.findings_saved == expected_total
+
+    state = _check_state(session_factory, check_id)
+    assert state.status == "completed"
+    assert state.stage is None
+    assert state.finished_at is not None
+    assert state.parse_mode == parse_mode
+    assert state.ruleset_id == expected_ruleset_id
+    assert state.total_findings == expected_total
+    assert state.error_code is None and state.error_message is None
+    assert (
+        state.error_count + state.warning_count + state.advice_count == expected_total
+    )
+    assert state.report_path == result.report_path
+    assert state.annotated_path == result.annotated_path
+
+    rows = _findings(session_factory, check_id)
+    assert len(rows) == expected_total
+    assert [row.position for row in rows] == list(range(expected_total))
+    kinds = Counter(row.kind for row in rows)
+    assert kinds == Counter(
+        {
+            "error": state.error_count,
+            "warning": state.warning_count,
+            "advice": state.advice_count,
+        }
+    ) - Counter({kind: 0 for kind in ("error", "warning", "advice")})
+    assert all(row.rule_key and row.code and row.evidence for row in rows)
+    assert all(row.kind in {"error", "warning", "advice"} for row in rows)
+    assert any(row.block_id for row in rows)
+
+    _assert_artifacts(
+        storage_dir,
+        result,
+        expected_total=expected_total,
+        parse_mode=parse_mode,
+    )
+
+
+def test_rerun_does_not_duplicate_findings(pipeline_db, tmp_path: Path) -> None:
+    """Повторный запуск заменяет находки и артефакты, а не добавляет новые."""
+    _engine, session_factory = pipeline_db
+    source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
+    if not source.is_file():
+        pytest.skip(f"нет файла ВКР backend/manual_test/{source.name}")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    first = run_check(check_id, session_factory, storage_dir)
+    rows_first = _findings(session_factory, check_id)
+    assert first.status == "completed"
+    assert len(rows_first) == first.total_findings == EXPECTED_BASE["doc3"]
+
+    second = run_check(check_id, session_factory, storage_dir)
+    rows_second = _findings(session_factory, check_id)
+    assert second.status == "completed"
+    assert len(rows_second) == len(rows_first) == EXPECTED_BASE["doc3"]
+    assert [row.position for row in rows_second] == list(range(len(rows_second)))
+
+    first_keys = [(row.rule_key, row.code, row.block_id, row.position) for row in rows_first]
+    second_keys = [(row.rule_key, row.code, row.block_id, row.position) for row in rows_second]
+    assert first_keys == second_keys
+
+    _assert_artifacts(
+        storage_dir,
+        second,
+        expected_total=EXPECTED_BASE["doc3"],
+        parse_mode="docx_only",
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("empty.docx", b""),
+        ("broken.docx", b"this is definitely not a docx package"),
+    ],
+)
+def test_broken_file_fails_as_parse_error(
+    pipeline_db, tmp_path: Path, filename: str, payload: bytes
+) -> None:
+    """Пустой или битый файл даёт failed/parse_error без артефактов и находок."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / filename
+    source.write_bytes(payload)
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "parse_error"
+    assert result.error_message and result.error_message.strip()
+    assert result.total_findings == 0 and result.findings_saved == 0
+    assert result.report_path is None and result.annotated_path is None
+
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed"
+    assert state.error_code == "parse_error"
+    assert state.stage == "parse"
+    assert state.total_findings == 0
+    assert state.report_path is None and state.annotated_path is None
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_unknown_format_fails_as_unsupported(pipeline_db, tmp_path: Path) -> None:
+    """Формат вне .docx/.pdf не разбирается и получает unsupported_format."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / "rabota.txt"
+    source.write_text("текст в неподдерживаемом формате", encoding="utf-8")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "unsupported_format"
+    assert "docx" in (result.error_message or "").lower()
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed" and state.error_code == "unsupported_format"
+    assert state.parse_mode is None
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_unknown_ruleset_fails_as_ruleset_error(
+    pipeline_db, tmp_path: Path, docx_builder
+) -> None:
+    """Неизвестный набор правил классифицируется как ruleset_error."""
+    _engine, session_factory = pipeline_db
+    source = docx_builder.build("rabota.docx")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(
+        check_id, session_factory, storage_dir, ruleset="нет-такого-профиля"
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == "ruleset_error"
+    message = result.error_message or ""
+    assert "base" in message and "urgpu" in message
+    assert _check_state(session_factory, check_id).status == "failed"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_annotation_error_is_classified_and_cleaned(
+    pipeline_db, tmp_path: Path, monkeypatch
+) -> None:
+    """Падение писателя даёт annotation_error и не оставляет полузаписанных файлов."""
+    _engine, session_factory = pipeline_db
+    source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
+    if not source.is_file():
+        pytest.skip(f"нет файла ВКР backend/manual_test/{source.name}")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    def _broken_annotate(*args, **kwargs):
+        raise AnnotationError("писатель недоступен")
+
+    monkeypatch.setattr(check_pipeline, "annotate_document", _broken_annotate)
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "annotation_error"
+    assert "писатель недоступен" in (result.error_message or "")
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed" and state.stage == "annotation"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_missing_check_raises(pipeline_db, tmp_path: Path) -> None:
+    """Несуществующий check_id — ошибка пайплайна, а не тихий failed."""
+    _engine, session_factory = pipeline_db
+    with pytest.raises(CheckPipelineError):
+        run_check(str(uuid4()), session_factory, tmp_path / "storage")
