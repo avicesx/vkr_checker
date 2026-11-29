@@ -938,6 +938,16 @@
               }
             }
           },
+          "503": {
+            "description": "Хранилище базы данных не настроено",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -984,6 +994,16 @@
           },
           "404": {
             "description": "Проверка не найдена",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Хранилище базы данных не настроено",
             "content": {
               "application/json": {
                 "schema": {
@@ -1058,6 +1078,16 @@
               }
             }
           },
+          "503": {
+            "description": "Хранилище базы данных не настроено",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -1121,6 +1151,16 @@
           },
           "409": {
             "description": "Результат проверки ещё не готов",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Хранилище базы данных не настроено",
             "content": {
               "application/json": {
                 "schema": {

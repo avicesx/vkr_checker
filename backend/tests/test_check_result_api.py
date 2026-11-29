@@ -147,7 +147,7 @@ def _complete_check(
         client,
         check_id,
         status="completed",
-        stage="annotation",
+        stage=None,
         attempts=1,
         total_findings=3,
         error_count=1,
@@ -197,6 +197,27 @@ def test_result_endpoints_return_conflict_until_completed(
     assert annotated_response.json() == {"detail": "Результат проверки ещё не готов"}
 
 
+def test_processing_check_exposes_current_stage(tmp_path: Path) -> None:
+    """у processing в статусе видна стадия, на которой работает воркер"""
+    with _client(tmp_path) as client:
+        created = _upload(client)
+        _set_check_values(
+            client,
+            created["id"],
+            status="processing",
+            stage="rules",
+            attempts=1,
+        )
+
+        response = client.get(f"/api/v1/checks/{created['id']}")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "processing"
+        assert body["stage"] == "rules"
+        assert body["result_available"] is False
+
+
 def test_completed_check_returns_status_report_and_annotated_file(
     tmp_path: Path,
 ) -> None:
@@ -215,7 +236,7 @@ def test_completed_check_returns_status_report_and_annotated_file(
         assert status_body["id"] == created["id"]
         assert status_body["created_at"] == created["created_at"]
         assert status_body["status"] == "completed"
-        assert status_body["stage"] == "annotation"
+        assert status_body["stage"] is None
         assert status_body["attempts"] == 1
         assert status_body["total_findings"] == 3
         assert status_body["error_count"] == 1

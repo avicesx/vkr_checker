@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -219,6 +220,11 @@ def _assert_artifacts(
     assert result.annotated_path == f"results/{result.check_id}/annotated{suffix}"
     for artifact in ("report.json", "report.md", "run.log", f"annotated{suffix}"):
         assert (results_dir / artifact).is_file(), artifact
+
+    if os.name == "posix":
+        assert stat.S_IMODE(results_dir.stat().st_mode) == 0o700
+        for artifact in ("report.json", "report.md", "run.log", f"annotated{suffix}"):
+            assert stat.S_IMODE((results_dir / artifact).stat().st_mode) == 0o600
 
     payload = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
     coverage = payload["coverage"]

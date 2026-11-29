@@ -96,6 +96,15 @@ def enqueue(session: Session, check_id: str) -> bool:
             stage=None,
             error_code=None,
             error_message=None,
+            total_findings=0,
+            error_count=0,
+            warning_count=0,
+            advice_count=0,
+            unchecked_count=0,
+            report_path=None,
+            annotated_path=None,
+            parse_mode=None,
+            ruleset_id=None,
             attempts=0,
         )
     )
@@ -213,7 +222,9 @@ def mark_failed(
     """Переводит проверку в терминальный ``failed`` с кодом и текстом ошибки.
 
     ``expected_attempt`` работает так же, как в ``mark_completed``: при
-    заданном токене обновляется только своя попытка в ``processing``.
+    заданном токене обновляется только своя попытка в ``processing``. Стадия
+    пайплайна не сбрасывается: у ``failed`` сохраняется последняя стадия, на
+    которой исполнитель остановился.
     """
     statement = update(UploadedCheck).where(UploadedCheck.id == check_id)
     if expected_attempt is not None:
@@ -224,7 +235,6 @@ def mark_failed(
     result = session.execute(
         statement.values(
             status=STATUS_FAILED,
-            stage=None,
             finished_at=func.now(),
             next_attempt_at=None,
             error_code=str(code)[:64],
@@ -270,7 +280,6 @@ def requeue_stale(
         attempts = check.attempts or 0
         if attempts >= max_attempts:
             check.status = STATUS_FAILED
-            check.stage = None
             check.finished_at = func.now()
             check.next_attempt_at = None
             check.error_code = STALE_ERROR_CODE

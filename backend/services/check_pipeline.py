@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import time
 from dataclasses import dataclass
@@ -119,6 +120,25 @@ def _remove_results(
         shutil.rmtree(staging_dir, ignore_errors=True)
     if final_dir is not None:
         shutil.rmtree(final_dir, ignore_errors=True)
+
+
+def _secure_results(root: Path) -> None:
+    """Ограничивает доступ к опубликованным артефактам: каталоги 0700, файлы 0600.
+
+    Ошибки ``chmod`` не отменяют уже опубликованный результат, но пишутся в лог:
+    на некоторых файловых системах (например, Windows) точные POSIX-права
+    недоступны.
+    """
+    try:
+        os.chmod(root, 0o700)
+    except OSError as exc:
+        logger.warning("Не удалось ограничить права каталога %s: %s", root, exc)
+    for path in root.rglob("*"):
+        mode = 0o700 if path.is_dir() else 0o600
+        try:
+            os.chmod(path, mode)
+        except OSError as exc:
+            logger.warning("Не удалось ограничить права %s: %s", path, exc)
 
 
 def _ownership_error(
@@ -507,7 +527,11 @@ def run_check(
 
     results_root = final_dir.parent
     try:
-        results_root.mkdir(parents=True, exist_ok=True)
+        results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(results_root, 0o700)
+        except OSError as exc:
+            logger.warning("Не удалось ограничить права %s: %s", results_root, exc)
         staging_dir = results_root / f".tmp-{uuid4().hex}"
         staging_dir.mkdir(parents=True, exist_ok=False)
     except OSError as exc:
@@ -711,6 +735,7 @@ def run_check(
                 if final_dir.exists():
                     shutil.rmtree(final_dir)
                 staging_dir.replace(final_dir)
+                _secure_results(final_dir)
             except OSError as exc:
                 publication_error = exc
                 _remove_results(final_dir=final_dir, staging_dir=staging_dir)

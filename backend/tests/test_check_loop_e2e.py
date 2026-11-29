@@ -329,6 +329,7 @@ def test_broken_thesis_fails_with_parse_error(
         assert status_response.status_code == 200
         status = status_response.json()
         assert status["status"] == "failed"
+        assert status["stage"] == "parse"
         assert status["error_code"] == "parse_error"
         assert status["error_message"] and status["error_message"].strip()
         assert status["total_findings"] == 0

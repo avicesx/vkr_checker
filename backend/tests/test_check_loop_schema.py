@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 BASELINE_REVISION = "95f6b91fcc64"
-HEAD_REVISION = "7c4a9e1b2d30"
+HEAD_REVISION = "9f3c1d7b5a20"
 
 BASELINE_UPLOAD_CHECK_COLUMNS = [
     "id",
@@ -87,7 +87,6 @@ FINDING_COLUMNS = [
 ]
 
 FINDING_INDEXES = {
-    "ix_finding_check_id": ["check_id"],
     "ix_finding_check_id_kind": ["check_id", "kind"],
     "ix_finding_code": ["code"],
 }
@@ -285,6 +284,7 @@ def test_finding_table_shape_indexes_and_foreign_key(
             assert indexes[name]["column_names"] == expected_columns, name
             assert indexes[name]["unique"] is False, name
         assert set(indexes) == set(FINDING_INDEXES)
+        assert "ix_finding_check_id" not in indexes
     finally:
         engine.dispose()
 

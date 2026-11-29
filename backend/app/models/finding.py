@@ -28,7 +28,6 @@ class Finding(Base):
         String(36),
         ForeignKey("upload_check.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     rule_key: Mapped[str] = mapped_column(Text, nullable=False)
     code: Mapped[str] = mapped_column(Text, nullable=False, index=True)

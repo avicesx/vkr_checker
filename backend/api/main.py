@@ -189,6 +189,7 @@ def create_app(
             400: {"model": ErrorResponse, "description": "Пустой файл"},
             413: {"model": ErrorResponse, "description": "Размер файла превышает 20 МиБ"},
             415: {"model": ErrorResponse, "description": "Неподдерживаемый или некорректный файл"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
         },
     )
     async def create_check(
@@ -230,7 +231,10 @@ def create_app(
         response_model=CheckResponse,
         tags=["Проверки"],
         summary="Получить статус проверки",
-        responses={404: {"model": ErrorResponse, "description": "Проверка не найдена"}},
+        responses={
+            404: {"model": ErrorResponse, "description": "Проверка не найдена"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
+        },
     )
     async def get_check_status(check_id: UUID) -> CheckResponse:
         """возвращает стадию, счётчики и готовность результата проверки"""
@@ -255,6 +259,7 @@ def create_app(
         responses={
             404: {"model": ErrorResponse, "description": "Проверка не найдена"},
             409: {"model": ErrorResponse, "description": "Результат проверки ещё не готов"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
         },
     )
     async def get_check_report(check_id: UUID) -> dict[str, Any]:
@@ -297,6 +302,7 @@ def create_app(
             },
             404: {"model": ErrorResponse, "description": "Проверка не найдена"},
             409: {"model": ErrorResponse, "description": "Результат проверки ещё не готов"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
         },
     )
     async def download_annotated(check_id: UUID) -> FileResponse:

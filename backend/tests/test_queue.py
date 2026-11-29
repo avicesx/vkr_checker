@@ -164,6 +164,49 @@ def test_enqueue_marks_check_queued_and_resets_attempts(engine, session_factory)
         assert queue.enqueue(session, str(uuid4())) is False
 
 
+@pytest.mark.parametrize("terminal_status", ["failed", "completed"])
+def test_enqueue_clears_previous_result_fields(
+    engine, session_factory, terminal_status: str
+) -> None:
+    """Повторная постановка стирает результат и ошибки прошлого запуска."""
+    check_id = _insert_check(engine, status=terminal_status, attempts=2)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE upload_check SET total_findings = 4, error_count = 1, "
+                "warning_count = 2, advice_count = 1, unchecked_count = 1, "
+                "report_path = '/data/results/report.json', "
+                "annotated_path = '/data/results/annotated.docx', "
+                "parse_mode = 'docx_only', ruleset_id = '5.3.0', "
+                "error_code = 'parse_error', error_message = 'старая ошибка', "
+                "stage = 'annotation' WHERE id = :id"
+            ),
+            {"id": check_id},
+        )
+
+    with session_factory.begin() as session:
+        assert queue.enqueue(session, check_id) is True
+
+    row = _row(engine, check_id)
+    assert row["status"] == "queued"
+    assert row["attempts"] == 0
+    assert row["total_findings"] == 0
+    assert row["error_count"] == 0
+    assert row["warning_count"] == 0
+    assert row["advice_count"] == 0
+    assert row["unchecked_count"] == 0
+    assert row["report_path"] is None
+    assert row["annotated_path"] is None
+    assert row["parse_mode"] is None
+    assert row["ruleset_id"] is None
+    assert row["error_code"] is None
+    assert row["error_message"] is None
+    assert row["stage"] is None
+    assert row["started_at"] is None
+    assert row["finished_at"] is None
+    assert row["next_attempt_at"] is None
+
+
 def test_claim_is_exclusive_for_two_connections(engine, session_factory) -> None:
     """Пока одна транзакция держит строку, вторая не получает ту же задачу."""
     check_id = _queued_check(engine)
@@ -437,6 +480,11 @@ def test_worker_marks_check_failed_when_runner_raises(engine, session_factory) -
         error_message = "Не удалось разобрать документ"
 
     def runner(_: str) -> None:
+        with session_factory.begin() as session:
+            session.execute(
+                text("UPDATE upload_check SET stage = 'rules' WHERE id = :id"),
+                {"id": check_id},
+            )
         raise PipelineError("внутренности пайплайна")
 
     worker = CheckWorker(session_factory, runner=runner, poll_interval=0.01)
@@ -444,6 +492,7 @@ def test_worker_marks_check_failed_when_runner_raises(engine, session_factory) -
 
     row = _row(engine, check_id)
     assert row["status"] == "failed"
+    assert row["stage"] == "rules"
     assert row["error_code"] == "parse_error"
     assert row["error_message"] == "Не удалось разобрать документ"
     assert row["finished_at"] is not None
