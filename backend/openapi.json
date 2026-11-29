@@ -1137,6 +1137,165 @@
             "format": "date-time",
             "title": "Created At",
             "description": "Время создания проверки в UTC"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage",
+            "description": "Текущий этап пайплайна: parse, rules, report или annotation. Заполняется воркером по ходу обработки."
+          },
+          "attempts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempts",
+            "description": "Сколько попыток обработки уже было у проверки"
+          },
+          "total_findings": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Findings",
+            "description": "Всего находок, сохранённых по проверке"
+          },
+          "error_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Count",
+            "description": "Находки уровня error"
+          },
+          "warning_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warning Count",
+            "description": "Находки уровня warning"
+          },
+          "advice_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advice Count",
+            "description": "Находки уровня advice"
+          },
+          "unchecked_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unchecked Count",
+            "description": "Фрагменты, которые не удалось проверить"
+          },
+          "result_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Available",
+            "description": "True, когда отчёт и размеченный документ готовы к скачиванию"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code",
+            "description": "Машиночитаемый код ошибки обработки"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message",
+            "description": "Текст ошибки обработки для показа пользователю"
+          },
+          "queued_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queued At",
+            "description": "Время постановки проверки в очередь в UTC"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At",
+            "description": "Время начала обработки воркером в UTC"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At",
+            "description": "Время завершения обработки в UTC"
           }
         },
         "type": "object",
@@ -1146,12 +1305,19 @@
           "created_at"
         ],
         "title": "CheckResponse",
-        "description": "данные проверки и её текущий статус",
+        "description": "данные проверки, её текущий статус и результат обработки",
         "examples": [
           {
+            "advice_count": 0,
+            "attempts": 0,
             "created_at": "2026-11-06T07:00:00Z",
+            "error_count": 0,
             "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
-            "status": "uploaded"
+            "result_available": false,
+            "status": "uploaded",
+            "total_findings": 0,
+            "unchecked_count": 0,
+            "warning_count": 0
           }
         ]
       },
