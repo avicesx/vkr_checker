@@ -73,8 +73,10 @@ def test_upload_creates_check_and_status_is_retrievable(
 
         assert response.status_code == 201
         created = response.json()
-        assert created["status"] == "uploaded"
+        assert created["status"] == "queued"
         assert created["id"]
+        assert created["queued_at"] is not None
+        assert created["result_available"] is False
 
         status_response = client.get(f"/api/v1/checks/{created['id']}")
 
@@ -388,4 +390,4 @@ def test_api_can_save_and_read_checks_in_postgresql(tmp_path: Path) -> None:
         status_response = client.get(f"/api/v1/checks/{check_id}")
 
     assert status_response.status_code == 200
-    assert status_response.json()["status"] == "uploaded"
+    assert status_response.json()["status"] == "queued"

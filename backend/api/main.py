@@ -5,21 +5,36 @@ import os
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, AsyncIterator
+from typing import Annotated, Any, AsyncIterator
 from uuid import UUID
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.database import create_database_engine, create_session_factory
 
 from .admin import router as admin_router
 from .models import CheckResponse, ErrorResponse
-from .storage import CheckStore
+from .storage import CheckNotFoundError, CheckNotReadyError, CheckStore
 
 MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
 DOCX_REQUIRED_PARTS = {"[Content_Types].xml", "word/document.xml"}
+DOCX_MEDIA_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+PDF_MEDIA_TYPE = "application/pdf"
+
+
+def _media_type_for(path: Path) -> str:
+    """Определяет MIME-тип размеченного документа по его расширению."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return PDF_MEDIA_TYPE
+    if suffix == ".docx":
+        return DOCX_MEDIA_TYPE
+    return "application/octet-stream"
 
 
 def _validate_docx(filename: str | None, content: bytes, field: str) -> str:
@@ -154,7 +169,7 @@ def create_app(
         response_model=CheckResponse,
         status_code=status.HTTP_201_CREATED,
         tags=["Проверки"],
-        summary="Загрузить ВКР и методичку",
+        summary="Загрузить ВКР и методичку и поставить проверку в очередь",
         responses={
             400: {"model": ErrorResponse, "description": "Пустой файл"},
             413: {"model": ErrorResponse, "description": "Размер файла превышает 20 МиБ"},
@@ -171,7 +186,7 @@ def create_app(
             File(description="Методичка в формате DOCX или PDF; не более 20 МиБ"),
         ],
     ) -> CheckResponse:
-        """проверяет и сохраняет файлы, затем возвращает ID новой проверки"""
+        """сохраняет файлы и ставит новую проверку в очередь со статусом queued"""
         thesis_content = await _read_limited(thesis, "thesis")
         thesis_filename = _validate_docx(thesis.filename, thesis_content, "thesis")
         guidelines_content = await _read_limited(guidelines, "guidelines")
@@ -203,7 +218,7 @@ def create_app(
         responses={404: {"model": ErrorResponse, "description": "Проверка не найдена"}},
     )
     async def get_check_status(check_id: UUID) -> CheckResponse:
-        """возвращает сохранённый статус проверки по её ID"""
+        """возвращает стадию, счётчики и готовность результата проверки"""
         if store is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -216,6 +231,85 @@ def create_app(
                 detail="Проверка не найдена",
             )
         return check
+
+    @application.get(
+        "/api/v1/checks/{check_id}/report",
+        response_model=dict[str, Any],
+        tags=["Проверки"],
+        summary="Получить JSON-отчёт проверки",
+        responses={
+            404: {"model": ErrorResponse, "description": "Проверка не найдена"},
+            409: {"model": ErrorResponse, "description": "Результат проверки ещё не готов"},
+        },
+    )
+    async def get_check_report(check_id: UUID) -> dict[str, Any]:
+        """отдаёт отчёт, сохранённый воркером, без абсолютных путей хранилища"""
+        if store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        try:
+            return await run_in_threadpool(store.read_report, str(check_id))
+        except CheckNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Проверка не найдена",
+            ) from exc
+        except CheckNotReadyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Результат проверки ещё не готов",
+            ) from exc
+
+    @application.get(
+        "/api/v1/checks/{check_id}/annotated",
+        response_class=FileResponse,
+        response_model=None,
+        tags=["Проверки"],
+        summary="Скачать размеченный документ",
+        responses={
+            200: {
+                "description": "Размеченный документ с комментариями или подсветкой",
+                "content": {
+                    DOCX_MEDIA_TYPE: {
+                        "schema": {"type": "string", "format": "binary"}
+                    },
+                    PDF_MEDIA_TYPE: {
+                        "schema": {"type": "string", "format": "binary"}
+                    },
+                },
+            },
+            404: {"model": ErrorResponse, "description": "Проверка не найдена"},
+            409: {"model": ErrorResponse, "description": "Результат проверки ещё не готов"},
+        },
+    )
+    async def download_annotated(check_id: UUID) -> FileResponse:
+        """отдаёт размеченный файл из хранилища с именем <stem>_annotated.<ext>"""
+        if store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        try:
+            path, filename = await run_in_threadpool(
+                store.get_annotated_file, str(check_id)
+            )
+        except CheckNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Проверка не найдена",
+            ) from exc
+        except CheckNotReadyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Результат проверки ещё не готов",
+            ) from exc
+        return FileResponse(
+            path,
+            media_type=_media_type_for(path),
+            filename=filename,
+        )
 
     return application
 

@@ -884,8 +884,8 @@
         "tags": [
           "Проверки"
         ],
-        "summary": "Загрузить ВКР и методичку",
-        "description": "проверяет и сохраняет файлы, затем возвращает ID новой проверки",
+        "summary": "Загрузить ВКР и методичку и поставить проверку в очередь",
+        "description": "сохраняет файлы и ставит новую проверку в очередь со статусом queued",
         "operationId": "create_check_api_v1_checks_post",
         "requestBody": {
           "content": {
@@ -957,7 +957,7 @@
           "Проверки"
         ],
         "summary": "Получить статус проверки",
-        "description": "возвращает сохранённый статус проверки по её ID",
+        "description": "возвращает стадию, счётчики и готовность результата проверки",
         "operationId": "get_check_status_api_v1_checks__check_id__get",
         "parameters": [
           {
@@ -984,6 +984,143 @@
           },
           "404": {
             "description": "Проверка не найдена",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/checks/{check_id}/report": {
+      "get": {
+        "tags": [
+          "Проверки"
+        ],
+        "summary": "Получить JSON-отчёт проверки",
+        "description": "отдаёт отчёт, сохранённый воркером, без абсолютных путей хранилища",
+        "operationId": "get_check_report_api_v1_checks__check_id__report_get",
+        "parameters": [
+          {
+            "name": "check_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Check Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Check Report Api V1 Checks  Check Id  Report Get"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Проверка не найдена",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Результат проверки ещё не готов",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/checks/{check_id}/annotated": {
+      "get": {
+        "tags": [
+          "Проверки"
+        ],
+        "summary": "Скачать размеченный документ",
+        "description": "отдаёт размеченный файл из хранилища с именем <stem>_annotated.<ext>",
+        "operationId": "download_annotated_api_v1_checks__check_id__annotated_get",
+        "parameters": [
+          {
+            "name": "check_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Check Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Размеченный документ с комментариями или подсветкой",
+            "content": {
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Проверка не найдена",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Результат проверки ещё не готов",
             "content": {
               "application/json": {
                 "schema": {
@@ -1130,7 +1267,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/CheckStatus",
-            "description": "Текущее состояние. После загрузки задаётся uploaded; значения queued, processing, completed и failed предназначены для фоновой обработки."
+            "description": "Текущее состояние. После загрузки задаётся queued; значения processing, completed и failed выставляет фоновый обработчик."
           },
           "created_at": {
             "type": "string",
@@ -1313,8 +1450,9 @@
             "created_at": "2026-11-06T07:00:00Z",
             "error_count": 0,
             "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
+            "queued_at": "2026-11-06T07:00:00Z",
             "result_available": false,
-            "status": "uploaded",
+            "status": "queued",
             "total_findings": 0,
             "unchecked_count": 0,
             "warning_count": 0

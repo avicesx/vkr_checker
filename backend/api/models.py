@@ -23,7 +23,7 @@ class CheckResponse(BaseModel):
             "examples": [
                 {
                     "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
-                    "status": "uploaded",
+                    "status": "queued",
                     "created_at": "2026-11-06T07:00:00Z",
                     "stage": None,
                     "attempts": 0,
@@ -35,7 +35,7 @@ class CheckResponse(BaseModel):
                     "result_available": False,
                     "error_code": None,
                     "error_message": None,
-                    "queued_at": None,
+                    "queued_at": "2026-11-06T07:00:00Z",
                     "started_at": None,
                     "finished_at": None,
                 }
@@ -46,8 +46,8 @@ class CheckResponse(BaseModel):
     id: UUID = Field(description="Уникальный идентификатор проверки")
     status: CheckStatus = Field(
         description=(
-            "Текущее состояние. После загрузки задаётся uploaded; значения queued, "
-            "processing, completed и failed предназначены для фоновой обработки."
+            "Текущее состояние. После загрузки задаётся queued; значения processing, "
+            "completed и failed выставляет фоновый обработчик."
         )
     )
     created_at: datetime = Field(description="Время создания проверки в UTC")
