@@ -54,6 +54,8 @@ _TOC_ENTRY_ID = re.compile(r"^(?P<container>toc_\d+)_e(?P<index>\d+)$")
 _DOT_LEADER = re.compile(r"[.·•…]{3,}")
 _WORD = re.compile(r"\w+", re.UNICODE)
 _PAGE_NUMBER_ONLY = re.compile(r"^[\s\-–—\d]+$")
+#: Сколько строк текста может занимать перенесённая запись оглавления.
+_MAX_TOC_WRAP_LINES = 3
 
 
 def mm_to_pt(value: Any) -> float:
@@ -132,6 +134,7 @@ class PdfLocator:
         self._toc_entries: Dict[str, Tuple[Any, Any]] = {}
         self._lines_cache: Dict[int, List[Tuple[pymupdf.Rect, str]]] = {}
         self._cache: Dict[str, List[Tuple[int, pymupdf.Rect]]] = {}
+        self._highlight_cache: Dict[str, List[Tuple[int, pymupdf.Rect]]] = {}
         self._page_boxes: Dict[int, pymupdf.Rect] = {}
         self._index_blocks()
 
@@ -231,6 +234,68 @@ class PdfLocator:
         rects = self._rects_for(key)
         self._cache[key] = rects
         return list(rects)
+
+    def highlight_rects_for(self, block_id: Any) -> List[Tuple[int, pymupdf.Rect]]:
+        """Полосы подсветки адреса: по одной на каждую строку текста.
+
+        PyMuPDF превращает каждый переданный прямоугольник в отдельный
+        четырёхугольник (quad), а appearance подсветки скругляется тем сильнее,
+        чем выше quad. Поэтому один объединённый прямоугольник многострочного
+        абзаца даёт «кляксу» на весь абзац и выходит за поля (находка F1
+        ревью). Здесь адресный прямоугольник остаётся ориентиром (страница,
+        диапазон по ``y``, границы по ``x``), но подсветка режется по строкам
+        текстового слоя: полоса берётся по самой строке, поэтому пустые строки
+        и межстрочные интервалы не закрашиваются.
+
+        Без текстового слоя или при отсутствии пересекающихся строк
+        возвращается адресный прямоугольник — прежнее поведение.
+        """
+        key = text_value(block_id).strip()
+        if not key:
+            return []
+        cached = self._highlight_cache.get(key)
+        if cached is not None:
+            return list(cached)
+        strips: List[Tuple[int, pymupdf.Rect]] = []
+        for page_index, rect in self.rects_for(key):
+            strips.extend(
+                (page_index, strip) for strip in self._line_strips(page_index, rect)
+            )
+        result = _dedupe(strips) if strips else []
+        self._highlight_cache[key] = result
+        return list(result)
+
+    def _line_strips(
+        self, page_index: int, rect: pymupdf.Rect
+    ) -> List[pymupdf.Rect]:
+        """Строки текста внутри адресного прямоугольника ``rect``.
+
+        Строка считается адресованной, если она перекрывает прямоугольник по
+        высоте хотя бы наполовину: так в подсветку не попадают соседние строки,
+        задетые границей координат парсера. По горизонтали полоса обрезается
+        границами адреса, по вертикали остаётся высотой самой строки.
+        """
+        if rect.is_empty:
+            return []
+        strips: List[pymupdf.Rect] = []
+        for line_rect, _text in self._page_lines(page_index):
+            height = line_rect.height
+            if height <= 0:
+                continue
+            overlap = min(line_rect.y1, rect.y1) - max(line_rect.y0, rect.y0)
+            if overlap < 0.5 * height:
+                continue
+            left = max(line_rect.x0, rect.x0)
+            right = min(line_rect.x1, rect.x1)
+            if right - left < 1.0:
+                continue
+            strip = self._clip(
+                page_index, pymupdf.Rect(left, line_rect.y0, right, line_rect.y1)
+            )
+            if strip is not None:
+                strips.append(strip)
+        strips.sort(key=lambda item: (item.y0, item.x0))
+        return strips
 
     def resolve(
         self, violations: Iterable[Any]
@@ -489,11 +554,20 @@ class PdfLocator:
         """Прямоугольник продолжения на одной странице: по строкам или полосой."""
         box = self.page_box(page_index)
         lines = self._lines_in_column(page_index, x0, x1)
+        if not lines:
+            # Абзац начался с красной строки: колонка блока уже текста
+            # продолжения, а короткая строка может и не пересечь её. Тогда
+            # ищем от левого края текста страницы, но левую границу берём у
+            # найденных строк, а не у отступа первой строки.
+            page_left = self._text_left(page_index)
+            if page_left is not None and page_left < x0:
+                lines = self._lines_in_column(page_index, page_left, x1)
         if lines:
             chosen = lines[:lines_count] if (last and lines_count > 0) else lines
             union = _union([rect for rect, _ in chosen])
             if union is not None:
-                return pymupdf.Rect(x0, union.y0, x1, union.y1)
+                right = max(x1, union.x1)
+                return pymupdf.Rect(union.x0, union.y0, right, union.y1)
         if box is None:
             return None
         top = self._text_top(page_index)
@@ -511,6 +585,13 @@ class PdfLocator:
         if count <= 0:
             return base.height
         return base.height / count
+
+    def _text_left(self, page_index: int) -> Optional[float]:
+        """Левый край текста страницы (``None`` без текстового слоя)."""
+        lines = self._page_lines(page_index)
+        if not lines:
+            return None
+        return min(rect.x0 for rect, _ in lines)
 
     def _text_top(self, page_index: int) -> float:
         """Верхняя граница текстовой области страницы."""
@@ -583,30 +664,45 @@ class PdfLocator:
     def _toc_entry_rects(
         self, container: Any, entry: Any
     ) -> List[Tuple[int, pymupdf.Rect]]:
-        """Строка записи оглавления по текстовому слою страниц оглавления."""
+        """Строки записи оглавления по текстовому слою страниц оглавления.
+
+        Запись может переноситься на две-три строки, а на странице всегда есть
+        колонцифра («2»), которая ни одной записи не соответствует. Поэтому
+        строка принимается только при реальном совпадении слов заголовка
+        (нулевой score отбрасывается), а для перенесённых записей проверяется
+        окно соседних строк: подсвечиваются все строки, вместе покрывающие
+        заголовок. Если совпадения нет, возвращается пустой список — находка
+        уходит в сводку, а не вешается на номер страницы.
+        """
         pages = self._page_range(container)
         if not pages:
             return []
         targets = _entry_targets(entry)
         if not targets:
             return []
-        best: Optional[Tuple[int, pymupdf.Rect]] = None
-        best_score = -1
+        best: Optional[Tuple[int, int, List[Tuple[str, pymupdf.Rect]]]] = None
         for page_index in range(pages[0], pages[1] + 1):
-            for rect, text in self._page_lines(page_index):
-                words = _normalized_words(text)
-                score = 0
-                for target in targets:
-                    if _contains_words(words, target):
-                        score = max(score, len(target))
-                if score <= best_score:
+            lines = [
+                (text, rect)
+                for rect, text in self._page_lines(page_index)
+                if not _PAGE_NUMBER_ONLY.match(text.strip())
+            ]
+            for target in targets:
+                window = _toc_target_window(lines, target)
+                if window is None:
                     continue
-                clipped = self._clip(page_index, rect)
-                if clipped is None:
-                    continue
-                best = (page_index, clipped)
-                best_score = score
-        return [best] if best is not None else []
+                score = len(target)
+                if best is None or score > best[0]:
+                    best = (score, page_index, window)
+        if best is None:
+            return []
+        page_index = best[1]
+        rects = [
+            (page_index, clipped)
+            for _text, rect in best[2]
+            if (clipped := self._clip(page_index, rect)) is not None
+        ]
+        return _dedupe(rects)
 
     def _page_range(self, block: Any) -> Optional[Tuple[int, int]]:
         """Диапазон страниц блока (нулевые индексы) или ``None``."""
@@ -728,6 +824,44 @@ def _dedupe(
         if page_index not in pages:
             pages.append(page_index)
     return result
+
+
+def _toc_target_window(
+    lines: Sequence[Tuple[str, pymupdf.Rect]], target: Sequence[str]
+) -> Optional[List[Tuple[str, pymupdf.Rect]]]:
+    """Минимальное окно соседних строк, вместе содержащих слова заголовка.
+
+    :param lines: строки страницы ``(текст, прямоугольник)`` сверху вниз, уже
+        без колонцифр.
+    :param target: слова заголовка записи оглавления.
+    :return: строки записи (одна или несколько при переносе) или ``None``,
+        если заголовок на странице не найден.
+
+    Совпадение ищется только с начала строки: запись оглавления всегда
+    начинается со своего номера или первого слова заголовка, а склейка
+    произвольных соседних строк давала ложные попадания (например, «2» из
+    предыдущей записи плюс «Methods» из следующей). Нулевое совпадение не
+    принимается: иначе первой строкой страницы окажется колонцифра.
+    """
+    if not target:
+        return None
+    limit = min(_MAX_TOC_WRAP_LINES, len(lines))
+    first = target[0]
+    for start in range(len(lines)):
+        head_words = _normalized_words(lines[start][0])
+        if not head_words or head_words[0] != first:
+            continue
+        words: List[str] = []
+        window: List[Tuple[str, pymupdf.Rect]] = []
+        for offset in range(limit):
+            if start + offset >= len(lines):
+                break
+            text, rect = lines[start + offset]
+            words.extend(_normalized_words(text))
+            window.append((text, rect))
+            if len(words) >= len(target) and list(words[: len(target)]) == list(target):
+                return window
+    return None
 
 
 def _entry_targets(entry: Any) -> List[List[str]]:

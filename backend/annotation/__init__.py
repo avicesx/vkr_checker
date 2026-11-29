@@ -50,6 +50,7 @@ __all__ = [
     "annotate_docx",
     "annotate_pdf",
     "default_out_path",
+    "unsupported_format_message",
 ]
 
 #: Суффикс → модуль писателя. Пакет не импортирует их до вызова.
@@ -57,6 +58,28 @@ _WRITER_MODULES = {
     ".docx": "docx_writer",
     ".pdf": "pdf_writer",
 }
+
+#: Подсказки для форматов, которые часто путают с поддерживаемыми.
+_FORMAT_HINTS = {
+    ".doc": "формат .doc не поддерживается, сконвертируйте файл в .docx",
+}
+
+
+def unsupported_format_message(suffix: str) -> str:
+    """Объясняет, почему формат не поддержан, и что делать пользователю.
+
+    Для старого бинарного ``.doc`` одного перечня поддерживаемых суффиксов
+    мало: человеку нужен следующий шаг, поэтому сообщение прямо предлагает
+    конвертацию в ``.docx``. Остальные суффиксы получают общий перечень.
+    """
+    hint = _FORMAT_HINTS.get(suffix)
+    if hint:
+        return hint
+    supported = ", ".join(sorted(_WRITER_MODULES))
+    return (
+        f"формат {suffix or '<без суффикса>'} не поддерживается; "
+        f"ожидается один из: {supported}"
+    )
 
 
 @runtime_checkable
@@ -104,10 +127,7 @@ def annotate(
         return annotate_pdf(
             src_path, out_path, parsed=parsed, writer=writer, options=options
         )
-    supported = ", ".join(sorted(_WRITER_MODULES))
-    raise AnnotationError(
-        f"формат {suffix or '<без суффикса>'} не поддерживается; ожидается один из: {supported}"
-    )
+    raise AnnotationError(unsupported_format_message(suffix))
 
 
 def annotate_docx(

@@ -233,6 +233,12 @@ def format_finding_block(
         expected_found = _expected_found(violation)
         if expected_found:
             lines.append(expected_found)
+    else:
+        # Без «Фактически» краткая строка не отличает находки одного кода:
+        # две проверки нумерации страниц выглядели как случайный дубль.
+        found = text_value(getattr(violation, "found_text", "")).strip()
+        if found:
+            lines.append(f"Фактически: {found}.")
     lines.append(format_location(violation, table_id=table_id))
     if not brief:
         quote = _quote(violation)

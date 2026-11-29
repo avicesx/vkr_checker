@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Optional, Sequence, Tuple
@@ -25,6 +26,8 @@ from annotation.models import (  # noqa: E402
     AnnotationOptions,
     Granularity,
     SummaryMode,
+    block_id_of,
+    code_of,
 )
 from annotation.pdf_locator import (  # noqa: E402
     MM_TO_PT,
@@ -203,6 +206,18 @@ def _annotations(path: Path) -> List[Tuple[int, str, dict]]:
         pdf.close()
 
 
+def _quads(annot: Any) -> List[pymupdf.Rect]:
+    """Четырёхугольники подсветки из ``annot.vertices``: по одному на строку."""
+    points = list(getattr(annot, "vertices", None) or [])
+    quads: List[pymupdf.Rect] = []
+    for start in range(0, len(points) - 3, 4):
+        chunk = points[start : start + 4]
+        xs = [point.x if hasattr(point, "x") else point[0] for point in chunk]
+        ys = [point.y if hasattr(point, "y") else point[1] for point in chunk]
+        quads.append(pymupdf.Rect(min(xs), min(ys), max(xs), max(ys)))
+    return quads
+
+
 def _write(
     src: Path,
     out: Path,
@@ -369,6 +384,50 @@ def test_locator_skips_page_number_line_on_continuation(tmp_path: Path) -> None:
         pdf.close()
 
 
+def test_locator_continuation_rect_starts_at_actual_lines(tmp_path: Path) -> None:
+    """Продолжение абзаца не обрезано слева отступом красной строки (D-4)."""
+    document = pymupdf.open()
+    document.new_page(width=_pt(210.0), height=_pt(297.0))
+    document.new_page(width=_pt(210.0), height=_pt(297.0))
+    document[0].insert_text(
+        pymupdf.Point(120.5, 70.0), "Indented first line", fontsize=10.5
+    )
+    document[1].insert_text(
+        pymupdf.Point(85.1, 70.0), "Continued line one of the paragraph", fontsize=10.5
+    )
+    document[1].insert_text(
+        pymupdf.Point(85.1, 84.0), "Continued line two", fontsize=10.5
+    )
+    src = tmp_path / "continuation-indent.pdf"
+    document.save(str(src))
+    document.close()
+
+    pdf = pymupdf.open(str(src))
+    try:
+        first = [rect for rect, _ in _page_lines(pdf, 0)]
+        second = [rect for rect, _ in _page_lines(pdf, 1)]
+        block = _paragraph(
+            _block(1),
+            1,
+            first,
+            page_end=2,
+            end_rects=second,
+            start_lines=1,
+            end_lines=2,
+        )
+        assert block.pdf_x_left_mm == pytest.approx(_mm(first[0].x0))
+        locator = PdfLocator(_document([block], 2), pdf)
+        rects = locator.rects_for(_block(1))
+        assert [page for page, _ in rects] == [0, 1]
+        continuation = rects[1][1]
+        expected_left = min(rect.x0 for rect in second)
+        assert continuation.x0 == pytest.approx(expected_left, abs=1.0)
+        assert continuation.x0 < first[0].x0 - 20.0
+        assert continuation.x1 >= max(rect.x1 for rect in second) - 1.0
+    finally:
+        pdf.close()
+
+
 # ----------------------------------------------------------------------
 # Локатор: оглавление и таблицы
 # ----------------------------------------------------------------------
@@ -425,6 +484,103 @@ def test_locator_resolves_toc_entry_with_dot_leaders_in_title(
         assert locator.rects_for("toc_0001_e001")
     finally:
         pdf.close()
+
+
+def test_writer_toc_entry_page_matches_highlight(tmp_path: Path) -> None:
+    """Запись оглавления на второй странице: та же страница в комментарии (D-3)."""
+    src = _build_pdf(
+        tmp_path / "toc-two-pages.pdf",
+        [
+            ["CONTENTS", "1 Introduction ........ 3"],
+            ["2 Methods ........ 5"],
+        ],
+    )
+    pdf = pymupdf.open(str(src))
+    try:
+        container = _toc_container(
+            1,
+            [
+                ("toc_0001_e001", "1 Introduction ........ 3", "1", "Introduction"),
+                ("toc_0001_e002", "2 Methods ........ 5", "2", "Methods"),
+            ],
+        )
+        container.page_end_est = 2
+    finally:
+        pdf.close()
+
+    violations = [_violation("toc_0001_e002", code="toc", page=1)]
+    out = tmp_path / "toc-two-pages.annotated.pdf"
+    result = _write(src, out, [container], violations, page_count=2)
+
+    assert result.comments_added == 1
+    highlights = [item for item in _annotations(out) if item[1] == "Highlight"]
+    assert len(highlights) == 1
+    page_index, _, info = highlights[0]
+    assert page_index == 1
+    assert "Стр. 2" in info["content"]
+    assert "Стр. 1" not in info["content"]
+
+
+def test_locator_wraps_toc_entry_and_ignores_page_number(
+    tmp_path: Path,
+) -> None:
+    """F2: перенесённая запись оглавления подсвечивается, колонцифра — нет."""
+    src = _build_pdf(
+        tmp_path / "toc-wrap.pdf",
+        [
+            [
+                "CONTENTS",
+                "2 Designing the export process",
+                "experience ........ 28",
+                "2",
+            ]
+        ],
+    )
+    pdf = pymupdf.open(str(src))
+    try:
+        lines = _page_lines(pdf, 0)
+        footer = lines[-1]
+        assert footer[1].strip() == "2"
+        container = _toc_container(
+            1,
+            [
+                (
+                    "toc_0001_e001",
+                    "2 Designing the export process experience ........ 28",
+                    "2",
+                    "2 Designing the export process experience",
+                )
+            ],
+        )
+        locator = PdfLocator(_document([container], 1), pdf)
+        rects = locator.rects_for("toc_0001_e001")
+        assert len(rects) == 2
+        assert [page_index for page_index, _ in rects] == [0, 0]
+        assert rects[0][1].y0 == pytest.approx(lines[1][0].y0, abs=1.5)
+        assert rects[1][1].y0 == pytest.approx(lines[2][0].y0, abs=1.5)
+        for _page_index, rect in rects:
+            assert abs(rect.y0 - footer[0].y0) > 1.0
+            assert rect.height < 25.0
+        clipped = " ".join(
+            pdf[0].get_text("text", clip=rect).strip() for _page_index, rect in rects
+        )
+        assert "Designing" in clipped
+        assert "experience" in clipped
+    finally:
+        pdf.close()
+
+    violations = [_violation("toc_0001_e001", code="toc", page=1)]
+    out = tmp_path / "toc-wrap.annotated.pdf"
+    result = _write(src, out, [container], violations, page_count=1)
+    assert result.comments_added == 1
+    annotated = pymupdf.open(str(out))
+    try:
+        page = annotated[0]
+        annot = next(iter(page.annots()))
+        assert len(_quads(annot)) == 2
+        assert "Стр. 1" in annot.info["content"]
+    finally:
+        annotated.close()
 
 
 def test_locator_cell_address_falls_back_to_row_and_table(
@@ -516,6 +672,103 @@ def test_writer_highlights_each_group_with_severity_color(tmp_path: Path) -> Non
         assert colors[0] == (1.0, 0.0, 0.0)
     finally:
         reopen.close()
+
+
+def test_writer_highlights_multiline_paragraph_line_by_line(
+    tmp_path: Path,
+) -> None:
+    """F1: многострочный абзац подсвечивается полосами по строкам, без «кляксы»."""
+    src = _build_pdf(
+        tmp_path / "multiline.pdf",
+        [
+            [
+                "First line of the paragraph body",
+                "Second line of the paragraph body",
+                "Third line of the paragraph body",
+                "Fourth line of the paragraph body",
+            ]
+        ],
+    )
+    pdf = pymupdf.open(str(src))
+    try:
+        lines = _page_lines(pdf, 0)
+        block = _paragraph(_block(1), 1, [rect for rect, _ in lines])
+        page_rect = pdf[0].rect
+    finally:
+        pdf.close()
+    violations = [_violation(_block(1))]
+    out = tmp_path / "multiline.annotated.pdf"
+    result = _write(src, out, [block], violations, page_count=1)
+
+    assert result.comments_added == 1
+    assert [kind for _, kind, _ in _annotations(out)] == ["Highlight"]
+
+    annotated = pymupdf.open(str(out))
+    try:
+        page = annotated[0]
+        annot = next(iter(page.annots()))
+        quads = _quads(annot)
+        assert len(quads) == len(lines) == 4
+        for quad, (line_rect, _text) in zip(quads, lines):
+            assert quad.y0 == pytest.approx(line_rect.y0, abs=1.5)
+            assert quad.y1 == pytest.approx(line_rect.y1, abs=1.5)
+            assert quad.height == pytest.approx(line_rect.height, abs=1.0)
+            assert quad.height < 25.0
+            assert quad.x0 >= line_rect.x0 - 2.0
+            assert quad.x1 <= line_rect.x1 + 2.0
+        for upper, lower in zip(quads, quads[1:]):
+            assert upper.y1 <= lower.y0 + 0.5
+        union = _union(quads)
+        assert annot.rect.x0 >= union.x0 - 6.0
+        assert annot.rect.y0 >= union.y0 - 6.0
+        assert annot.rect.x1 <= union.x1 + 6.0
+        assert annot.rect.y1 <= union.y1 + 6.0
+        assert annot.rect.x0 >= 60.0
+        assert annot.rect.x1 <= page_rect.x1 - 60.0
+    finally:
+        annotated.close()
+
+
+def test_writer_highlights_multiline_table_by_rows(tmp_path: Path) -> None:
+    """F1: таблица подсвечивается по строкам, а не одним прямоугольником."""
+    src = _build_pdf(
+        tmp_path / "table-lines.pdf",
+        [["Table caption", "First table row text", "Second table row text"]],
+    )
+    pdf = pymupdf.open(str(src))
+    try:
+        lines = _page_lines(pdf, 0)
+        table_rect = _union([lines[1][0], lines[2][0]])
+        table = SimpleNamespace(
+            block_id="tbl_0001",
+            block_type="table",
+            page_start_est=1,
+            page_end_est=1,
+            pdf_x_left_mm=_mm(table_rect.x0),
+            pdf_y_top_mm=_mm(table_rect.y0),
+            pdf_x_right_mm=_mm(table_rect.x1),
+            pdf_y_bottom_mm=_mm(table_rect.y1),
+            rows=[],
+        )
+    finally:
+        pdf.close()
+    violations = [_violation("tbl_0001", code="table_layout", page=1)]
+    out = tmp_path / "table-lines.annotated.pdf"
+    result = _write(src, out, [table], violations, page_count=1)
+
+    assert result.comments_added == 1
+    annotated = pymupdf.open(str(out))
+    try:
+        page = annotated[0]
+        annot = next(iter(page.annots()))
+        quads = _quads(annot)
+        assert len(quads) == 2
+        for quad, (line_rect, _text) in zip(quads, lines[1:]):
+            assert quad.y0 == pytest.approx(line_rect.y0, abs=1.5)
+            assert quad.height == pytest.approx(line_rect.height, abs=1.0)
+        assert quads[0].y0 > lines[0][0].y0 + 10.0
+    finally:
+        annotated.close()
 
 
 def test_writer_merges_findings_of_one_block_into_one_annotation(
@@ -653,8 +906,10 @@ def test_writer_replace_removes_previous_author_annotations(
     assert titles.count("Другой проверяющий") == 1
 
 
-def test_writer_skip_keeps_previous_annotations_and_warns(tmp_path: Path) -> None:
-    """Режим ``skip`` оставляет старые аннотации и добавляет предупреждение."""
+def test_writer_skip_copies_file_and_does_not_duplicate_annotations(
+    tmp_path: Path,
+) -> None:
+    """Режим ``skip`` не аннотирует повторно: копия и предупреждение (D-1)."""
     src = _build_pdf(tmp_path / "skip.pdf", [["Block body line"]])
     pdf = pymupdf.open(str(src))
     try:
@@ -664,13 +919,21 @@ def test_writer_skip_keeps_previous_annotations_and_warns(tmp_path: Path) -> Non
     violations = [_violation(_block(1))]
 
     first = tmp_path / "skip-first.pdf"
-    _write(src, first, blocks, violations, page_count=1)
+    first_result = _write(src, first, blocks, violations, page_count=1)
+    assert first_result.comments_added == 1
+
     second = tmp_path / "skip-second.pdf"
     result = _write(first, second, blocks, violations, page_count=1)
 
-    assert any("skip" in warning for warning in result.warnings)
+    assert result.comments_added == 0
+    assert result.findings_total == 0
+    assert result.is_complete
+    assert len(result.warnings) == 1
+    assert "skip" in result.warnings[0]
+    assert "replace" in result.warnings[0]
+    assert second.read_bytes() == first.read_bytes()
     annots = _annotations(second)
-    assert sum(1 for _, _, info in annots if info["title"] == "Нормоконтроль") == 2
+    assert sum(1 for _, _, info in annots if info["title"] == "Нормоконтроль") == 1
 
 
 def test_writer_returns_warning_for_scan_without_text_layer(tmp_path: Path) -> None:
@@ -818,13 +1081,137 @@ def test_acceptance_real_pdf_is_annotated_without_loss(
     annots = _annotations(out)
     highlights = [item for item in annots if item[1] == "Highlight"]
     stickers = [item for item in annots if item[1] == "Text"]
-    assert len(highlights) >= len(result.groups)
-    assert len(stickers) == 1
-    assert stickers[0][0] == 0
-    assert stickers[0][2]["content"].startswith("Замечания без точного места:")
+    assert len(highlights) >= 1
+    # У находок уровня страницы (номер страницы, объём) подсветки нет:
+    # вместо неё заметка в углу страницы, плюс сводка по неразмещённым.
+    summary = [
+        item
+        for item in stickers
+        if item[2]["content"].startswith("Замечания без точного места:")
+    ]
+    assert len(summary) == 1
+    assert summary[0][0] == 0
+    page_notes = [item for item in stickers if item not in summary]
+    page_level = {
+        code_of(item)
+        for item in report.violations
+        if code_of(item) in pdf_writer.PAGE_LEVEL_CODES and block_id_of(item)
+    }
+    if page_level:
+        assert page_notes
+        assert all(
+            item[2]["content"].startswith(("Ошибка.", "Замечание.", "Информация."))
+            for item in page_notes
+        )
 
     reparsed = parse_pdf(out)
     assert len(reparsed.blocks) == blocks
     assert [
         getattr(block, "text_raw", None) for block in reparsed.blocks
     ] == [getattr(block, "text_raw", None) for block in document.blocks]
+
+    # D-3: страница записи оглавления в комментарии совпадает с подсветкой.
+    toc_addresses = {
+        block_id_of(violation)
+        for violation in report.violations
+        if block_id_of(violation)
+        and re.match(r"^toc_\d+_e\d+$", block_id_of(violation) or "")
+    }
+    checked = pymupdf.open(str(out))
+    try:
+        locator = PdfLocator(document, checked)
+        for address in toc_addresses:
+            for page_index, _ in locator.rects_for(address):
+                expected = f"Стр. {page_index + 1}"
+                assert any(
+                    page == page_index and expected in info["content"]
+                    for page, kind, info in highlights
+                    if kind == "Highlight"
+                ), f"{address}: нет подсветки со страницей {page_index + 1}"
+    finally:
+        checked.close()
+
+    # D-4: подсветка продолжения абзаца покрывает строки страницы продолжения.
+    checked = pymupdf.open(str(out))
+    try:
+        locator = PdfLocator(document, checked)
+        for block in document.blocks:
+            if getattr(block, "page_start_est", None) == getattr(
+                block, "page_end_est", None
+            ):
+                continue
+            for page_index, rect in locator.rects_for(block.block_id)[1:]:
+                lines = [
+                    line
+                    for line in _page_lines(checked, page_index)
+                    if rect.y0 - 2.0 <= line[0].y0 <= rect.y1 + 2.0
+                ]
+                assert lines, f"{block.block_id}: нет строк на странице {page_index}"
+                assert rect.x0 <= min(line[0].x0 for line in lines) + 1.5, (
+                    f"{block.block_id}: подсветка обрезана слева на странице "
+                    f"{page_index + 1}"
+                )
+    finally:
+        checked.close()
+
+    # D-1: повторный запуск в режиме skip не дублирует аннотации.
+    repeated = tmp_path / "annotated-skip.pdf"
+    repeat = annotate_pdf(str(out), str(repeated), parsed=report)
+    assert repeat.comments_added == 0
+    assert repeat.findings_total == 0
+    assert repeat.is_complete
+    assert any("skip" in warning for warning in repeat.warnings)
+    assert repeated.read_bytes() == out.read_bytes()
+    assert len(_annotations(repeated)) == len(annots)
+
+
+def test_locator_real_toc_entries_stay_on_outline_lines() -> None:
+    """F2: записи оглавления Мартемьяновой находятся на строках, не на колонцифре."""
+    from parser.pdf import parse_pdf
+
+    source = MANUAL_TEST / REAL_CASES[1][0]
+    if not source.exists():
+        pytest.skip(f"нет реального документа для приёмки: {source}")
+
+    document = parse_pdf(source)
+    containers = [
+        block
+        for block in document.blocks
+        if getattr(block, "block_type", None) == "toc_block"
+    ]
+    assert containers, "в документе нет контейнера оглавления"
+    container = containers[0]
+    allowed_pages = {container.page_start_est - 1}
+    if getattr(container, "page_end_est", None) is not None:
+        allowed_pages.add(container.page_end_est - 1)
+
+    pdf = pymupdf.open(str(source))
+    try:
+        locator = PdfLocator(document, pdf)
+        for entry in container.entries:
+            rects = locator.rects_for(entry.block_id)
+            assert rects, f"{entry.block_id}: строка оглавления не найдена"
+            for page_index, rect in rects:
+                assert page_index in allowed_pages
+                assert rect.height < 30.0
+                clipped = pdf[page_index].get_text("text", clip=rect).strip()
+                assert clipped
+                assert not clipped.isdigit()
+
+        for address in ("toc_0001_e009", "toc_0001_e014", "toc_0001_e025"):
+            rects = locator.rects_for(address)
+            assert rects, f"{address}: строка оглавления не найдена"
+            page_index = rects[0][0]
+            assert page_index == container.page_start_est - 1
+            page_lines = _page_lines(pdf, page_index)
+            footers = [rect for rect, text in page_lines if text.strip().isdigit()]
+            for _page_index, rect in rects:
+                assert rect.y1 < max(line[0].y1 for line in page_lines)
+                if footers:
+                    assert rect.y1 < min(footer.y0 for footer in footers) - 1.0
+                clipped = pdf[page_index].get_text("text", clip=rect).strip()
+                assert clipped
+                assert not clipped.isdigit()
+    finally:
+        pdf.close()
+

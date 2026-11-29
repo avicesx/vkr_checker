@@ -316,7 +316,10 @@ def test_multiple_findings_are_numbered_and_brief_after_first() -> None:
 
     assert text.count("Ожидается:") == 1
     assert "Требование:" in text
-    assert "\n\n2) Замечание. Шрифт текста\nВторая находка.\nСтр. 2, таблица 1, строка 2, колонка 3" in text
+    assert (
+        "\n\n2) Замечание. Шрифт текста\nВторая находка.\nФактически: Arial."
+        "\nСтр. 2, таблица 1, строка 2, колонка 3" in text
+    )
     assert text.index("Первая находка.") < text.index("2) Замечание.")
 
 

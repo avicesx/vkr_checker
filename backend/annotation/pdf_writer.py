@@ -17,17 +17,22 @@
 первой странице. Режим ``SummaryMode.INSERT_BLOCK`` для PDF не вставляет текст
 (это сдвинуло бы страницы) — стикер ставится в любом случае.
 
-Существующие аннотации автора не перезаписываются: в режиме ``skip`` они
-остаются как есть и попадают в предупреждение, в режиме ``replace`` удаляются
-через ``page.delete_annot`` и ставятся заново.
+Существующие аннотации автора: в режиме ``skip`` (по умолчанию) файл не
+аннотируется — он копируется без изменений, а в ``warnings`` попадает
+предупреждение с подсказкой про ``replace``; в режиме ``replace`` свои
+аннотации удаляются через ``page.delete_annot`` и ставятся заново, чужие не
+трогаются.
 
 Сохранение — ``doc.save(out, garbage=3, deflate=True)``; исходный файл не
 меняется, текстовый слой и число страниц сохраняются.
 """
 from __future__ import annotations
 
+import copy
 import os
+import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -42,6 +47,7 @@ from .models import (
     REASON_EMPTY_ANCHOR,
     REASON_UNRESOLVED_ADDRESS,
     UnplacedFinding,
+    block_id_of,
     code_of,
     message_of,
     page_of,
@@ -83,6 +89,21 @@ _SEVERITY_RANK = {"info": 1, "warning": 2, "error": 3}
 _MIN_TEXT_CHARS = 10
 #: Отступ стикера от правого верхнего угла первой страницы, пункты.
 _STICKER_MARGIN_PT = 30.0
+#: Шаг между заметками в правом нижнем углу страницы, пункты.
+_PAGE_NOTE_STEP_PT = 22.0
+
+#: Проверки, у которых адрес — страница или документ целиком. Подсветка
+#: первого абзаца для них бессмысленна (например, номер страницы оказывался
+#: на шапке титульного листа), поэтому находка показывается заметкой в углу.
+PAGE_LEVEL_CODES = frozenset(
+    {
+        "document_volume",
+        "margin",
+        "page_format",
+        "page_number_position",
+        "page_orientation",
+    }
+)
 
 
 class PdfWriter:
@@ -141,14 +162,30 @@ class PdfWriter:
                 warnings.append(SIGNED_DOCUMENT_WARNING)
 
             existing = _existing_author_annots(pdf, options.author)
+            if existing and options.existing_comments != EXISTING_COMMENTS_REPLACE:
+                # Как и в DOCX: повторная аннотация в режиме skip не выполняется,
+                # иначе каждый прогон дублировал бы все подсветки.
+                pdf.close()
+                pdf = None
+                _copy_unchanged(source, target)
+                return AnnotationResult(
+                    out_path=target,
+                    comments_added=0,
+                    findings_total=0,
+                    warnings=[
+                        "в документе уже есть "
+                        f"{len(existing)} аннотаций автора «{options.author}»; "
+                        "режим skip — файл скопирован без изменений, аннотация "
+                        "не выполнялась. Для переаннотации выберите "
+                        "existing_comments='replace'."
+                    ],
+                )
             if existing:
-                if options.existing_comments == EXISTING_COMMENTS_REPLACE:
-                    _delete_annots(existing)
-                else:
-                    warnings.append(
-                        f"в документе уже есть {len(existing)} аннотаций автора "
-                        f"«{options.author}»: режим skip — они не изменены"
-                    )
+                _delete_annots(existing)
+                warnings.append(
+                    f"режим replace: удалены свои аннотации ({len(existing)}) "
+                    "и поставлены заново; чужие аннотации не тронуты"
+                )
 
             locator = PdfLocator(document_model, pdf)
             grouping = group_violations(findings, locator.resolver(), options)
@@ -156,6 +193,7 @@ class PdfWriter:
             groups: List[AnnotationGroup] = []
             unplaced: List[UnplacedFinding] = list(grouping.unplaced)
             comments_added = 0
+            page_note_slot = 0
             for group in grouping.groups:
                 per_page = _group_rects(locator, group)
                 if not per_page:
@@ -169,7 +207,28 @@ class PdfWriter:
                         for finding in group.findings
                     )
                     continue
-                content = format_group_comment(group, options)
+                content = _group_content(group, options, per_page)
+                if code_of(group.findings[0]) in PAGE_LEVEL_CODES:
+                    page_index = sorted(per_page)[0]
+                    page = pdf[page_index]
+                    point = pymupdf.Point(
+                        page.rect.x1 - _STICKER_MARGIN_PT,
+                        page.rect.y1
+                        - _STICKER_MARGIN_PT
+                        - _PAGE_NOTE_STEP_PT * page_note_slot,
+                    )
+                    note = page.add_text_annot(point, content, icon="Note")
+                    if note is not None:
+                        note.set_info(
+                            title=options.author,
+                            subject=options.initials,
+                            content=content,
+                        )
+                        note.update()
+                        comments_added += 1
+                        page_note_slot += 1
+                    groups.append(group)
+                    continue
                 color = SEVERITY_COLORS.get(_group_severity(group), _DEFAULT_COLOR)
                 for page_index in sorted(per_page):
                     page = pdf[page_index]
@@ -308,14 +367,89 @@ def _run_default_engine(document: Any) -> List[Any]:
 def _group_rects(
     locator: PdfLocator, group: AnnotationGroup
 ) -> Dict[int, List[pymupdf.Rect]]:
-    """Прямоугольники группы по страницам, без повторов."""
+    """Полосы подсветки группы по страницам, без повторов.
+
+    Локатор отдаёт по полосе на каждую строку текста: PyMuPDF строит quad на
+    каждый прямоугольник, поэтому подсветка идёт по строкам, как в Word, а не
+    одним раздутым прямоугольником на весь абзац (находка F1 ревью). Для
+    адресов без текстового слоя берётся адресный прямоугольник.
+    """
     per_page: Dict[int, List[pymupdf.Rect]] = {}
     for block_id in _unique(group.block_ids):
-        for page_index, rect in locator.rects_for(block_id):
-            rects = per_page.setdefault(page_index, [])
-            if not any(_same_rect(existing, rect) for existing in rects):
-                rects.append(rect)
+        rects = locator.highlight_rects_for(block_id) or locator.rects_for(block_id)
+        for page_index, rect in rects:
+            page_rects = per_page.setdefault(page_index, [])
+            if not any(_same_rect(existing, rect) for existing in page_rects):
+                page_rects.append(rect)
     return {page: rects for page, rects in per_page.items() if rects}
+
+
+#: Адрес записи оглавления: ``toc_NNNN_eNNN``.
+_TOC_ENTRY_ADDRESS = re.compile(r"^toc_\d+_e\d+$")
+
+
+def _group_content(
+    group: AnnotationGroup,
+    options: AnnotationOptions,
+    per_page: Dict[int, List[pymupdf.Rect]],
+) -> str:
+    """Текст комментария группы с уточнённой страницей для записей оглавления.
+
+    Движок ставит записи оглавления страницу начала контейнера, а сама строка
+    может лежать на следующей странице (оглавление на две страницы). Тогда в
+    комментарии нужна страница подсветки, иначе «Стр. 5» указывает не туда.
+    """
+    adjusted = _with_highlight_page(group, per_page)
+    return format_group_comment(adjusted, options)
+
+
+def _with_highlight_page(
+    group: AnnotationGroup, per_page: Dict[int, List[pymupdf.Rect]]
+) -> AnnotationGroup:
+    """Копия группы, где у записей оглавления страница взята из подсветки."""
+    if not per_page:
+        return group
+    page = min(per_page) + 1
+    findings: List[Any] = []
+    changed = False
+    for finding in group.findings:
+        address = block_id_of(finding) or ""
+        if _TOC_ENTRY_ADDRESS.match(address) and page_of(finding) != page:
+            findings.append(_with_page(finding, page))
+            changed = True
+        else:
+            findings.append(finding)
+    if not changed:
+        return group
+    return replace(group, findings=tuple(findings))
+
+
+def _with_page(finding: Any, page: int) -> Any:
+    """Копия нарушения с другой страницей адреса (модели и SimpleNamespace)."""
+    location = getattr(finding, "location", None)
+    if location is None:
+        return finding
+    model_copy = getattr(location, "model_copy", None)
+    if callable(model_copy):
+        location = model_copy(
+            update={"page_start_est": page, "page_end_est": page}
+        )
+    else:
+        try:
+            location = copy.copy(location)
+            location.page_start_est = page
+            location.page_end_est = page
+        except Exception:  # pragma: no cover - защита от неизменяемых объектов
+            return finding
+    finding_copy = getattr(finding, "model_copy", None)
+    if callable(finding_copy):
+        return finding_copy(update={"location": location})
+    try:
+        copied = copy.copy(finding)
+        copied.location = location
+        return copied
+    except Exception:  # pragma: no cover - защита от неизменяемых объектов
+        return finding
 
 
 def _unique(values: Iterable[Any]) -> List[Any]:
