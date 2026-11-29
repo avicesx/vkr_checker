@@ -32,6 +32,8 @@ MANUAL_TEST_DIR = Path(__file__).resolve().parent.parent / "manual_test"
 THESIS = "3.docx"
 GUIDELINES = "2.docx"
 EXPECTED_FINDINGS = 648
+PDF_THESIS = "2_Смолина_Е_П_РИ_420943_Пояснительная_записка_к_ВКР_1.pdf"
+PDF_EXPECTED_FINDINGS = 39
 
 pytestmark = pytest.mark.skipif(
     not TEST_DATABASE_URL,
@@ -93,25 +95,33 @@ def _require_document(filename: str) -> Path:
     return path
 
 
-def _upload(client: TestClient) -> dict[str, Any]:
+def _media_type(path: Path) -> str:
+    """Возвращает Content-Type по расширению реального документа."""
+    if path.suffix.lower() == ".pdf":
+        return "application/pdf"
+    return (
+        "application/vnd.openxmlformats-officedocument."
+        "wordprocessingml.document"
+    )
+
+
+def _upload(
+    client: TestClient,
+    thesis_name: str = THESIS,
+    guidelines_name: str = GUIDELINES,
+) -> dict[str, Any]:
     """Загружает реальную ВКР и методичку, возвращает ответ API."""
-    thesis = _require_document(THESIS)
-    guidelines = _require_document(GUIDELINES)
+    thesis = _require_document(thesis_name)
+    guidelines = _require_document(guidelines_name)
     with thesis.open("rb") as thesis_file, guidelines.open("rb") as guidelines_file:
         response = client.post(
             "/api/v1/checks",
             files={
-                "thesis": (
-                    thesis.name,
-                    thesis_file,
-                    "application/vnd.openxmlformats-officedocument."
-                    "wordprocessingml.document",
-                ),
+                "thesis": (thesis.name, thesis_file, _media_type(thesis)),
                 "guidelines": (
                     guidelines.name,
                     guidelines_file,
-                    "application/vnd.openxmlformats-officedocument."
-                    "wordprocessingml.document",
+                    _media_type(guidelines),
                 ),
             },
         )
@@ -191,6 +201,72 @@ def test_upload_worker_completes_and_serves_artifacts(
 
         findings = _finding_count(application.state.session_factory, check_id)
         assert findings == EXPECTED_FINDINGS
+
+
+def test_pdf_thesis_passes_full_check_loop(
+    e2e_database_url: str, storage_dir: Path
+) -> None:
+    """PDF-ВКР проходит загрузку, воркер, отчёт и скачивание PDF-артефакта."""
+    pymupdf = pytest.importorskip("pymupdf")
+    source = _require_document(PDF_THESIS)
+    application = create_app(storage_dir=storage_dir, database_url=e2e_database_url)
+    with TestClient(application) as client:
+        payload = _upload(client, thesis_name=PDF_THESIS)
+        check_id = payload["id"]
+        assert payload["total_findings"] == 0
+
+        thesis_path = _stored_path(
+            application.state.session_factory, check_id, "thesis_path"
+        )
+        assert thesis_path.name == "thesis.pdf"
+        assert thesis_path.parent == storage_dir / "files" / check_id
+
+        worker = CheckWorker(
+            application.state.session_factory,
+            storage_dir=storage_dir,
+            poll_interval=0.01,
+        )
+        assert worker.run_once() is True
+
+        status = client.get(f"/api/v1/checks/{check_id}").json()
+        assert status["status"] == "completed"
+        assert status["attempts"] == 1
+        assert status["total_findings"] == PDF_EXPECTED_FINDINGS
+        assert status["result_available"] is True
+        assert status["error_code"] is None
+        assert status["error_message"] is None
+
+        report_response = client.get(f"/api/v1/checks/{check_id}/report")
+        assert report_response.status_code == 200
+        coverage = report_response.json()["coverage"]
+        assert coverage["parse_mode"] == "pdf_only"
+        assert coverage["rule_findings"] == PDF_EXPECTED_FINDINGS
+
+        annotated_response = client.get(f"/api/v1/checks/{check_id}/annotated")
+        assert annotated_response.status_code == 200
+        assert annotated_response.headers["content-type"] == "application/pdf"
+        assert annotated_response.content.startswith(b"%PDF-")
+        disposition = annotated_response.headers["content-disposition"]
+        assert "attachment" in disposition
+        assert "_annotated.pdf" in disposition
+
+        annotated_path = _stored_path(
+            application.state.session_factory, check_id, "annotated_path"
+        )
+        if not annotated_path.is_absolute():
+            annotated_path = storage_dir / annotated_path
+        assert annotated_path.name == "annotated.pdf"
+
+        with pymupdf.open(str(source)) as original, pymupdf.open(
+            str(annotated_path)
+        ) as annotated:
+            assert annotated.page_count == original.page_count
+            assert [page.get_text() for page in annotated] == [
+                page.get_text() for page in original
+            ]
+
+        findings = _finding_count(application.state.session_factory, check_id)
+        assert findings == PDF_EXPECTED_FINDINGS
 
 
 def test_rerun_does_not_duplicate_findings(

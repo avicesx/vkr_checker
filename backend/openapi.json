@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "API нормоконтроля ВКР",
-    "description": "Загрузка ВКР и методички для создания проверки. Записи хранятся в PostgreSQL, файлы — в подключённом каталоге.",
+    "description": "Загрузка ВКР (DOCX или PDF) и методички для создания проверки. Записи хранятся в PostgreSQL, файлы — в подключённом каталоге.",
     "version": "1.0.0"
   },
   "paths": {
@@ -1226,7 +1226,7 @@
             "type": "string",
             "contentMediaType": "application/octet-stream",
             "title": "Thesis",
-            "description": "ВКР в формате DOCX; не более 20 МиБ"
+            "description": "ВКР в формате DOCX или PDF; не более 20 МиБ"
           },
           "guidelines": {
             "type": "string",

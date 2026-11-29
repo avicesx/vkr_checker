@@ -73,7 +73,8 @@ class CheckStore:
         queued_at = datetime.now(timezone.utc)
         temporary_dir = Path(tempfile.mkdtemp(prefix=".upload-", dir=self.files_dir))
         final_dir = self.files_dir / check_id
-        thesis_path = final_dir / "thesis.docx"
+        thesis_extension = Path(thesis_filename).suffix.lower() or ".docx"
+        thesis_path = final_dir / f"thesis{thesis_extension}"
         guidelines_extension = Path(guidelines_filename).suffix.lower()
         guidelines_path = final_dir / f"guidelines{guidelines_extension}"
 

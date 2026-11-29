@@ -56,19 +56,34 @@ def _validate_docx(filename: str | None, content: bytes, field: str) -> str:
     return filename
 
 
-def _validate_pdf(filename: str | None, content: bytes) -> str:
+def _validate_pdf(
+    filename: str | None, content: bytes, field: str = "guidelines"
+) -> str:
     """проверяет расширение PDF и сигнатуру файла"""
     if not filename or Path(filename).suffix.lower() != ".pdf":
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Поле guidelines должно содержать файл .docx или .pdf",
+            detail=f"Поле {field} должно содержать файл .pdf",
         )
     if not content.startswith(b"%PDF-"):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Поле guidelines не является корректным документом PDF",
+            detail=f"Поле {field} не является корректным документом PDF",
         )
     return filename
+
+
+def _validate_thesis(filename: str | None, content: bytes) -> str:
+    """выбирает проверку ВКР по расширению: DOCX или PDF"""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix == ".docx":
+        return _validate_docx(filename, content, "thesis")
+    if suffix == ".pdf":
+        return _validate_pdf(filename, content, "thesis")
+    raise HTTPException(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        detail="Поле thesis должно содержать файл .docx или .pdf",
+    )
 
 
 async def _read_limited(upload: UploadFile, field: str) -> bytes:
@@ -133,7 +148,7 @@ def create_app(
     application = FastAPI(
         title="API нормоконтроля ВКР",
         description=(
-            "Загрузка ВКР и методички для создания проверки. "
+            "Загрузка ВКР (DOCX или PDF) и методички для создания проверки. "
             "Записи хранятся в PostgreSQL, файлы — в подключённом каталоге."
         ),
         version="1.0.0",
@@ -179,7 +194,7 @@ def create_app(
     async def create_check(
         thesis: Annotated[
             UploadFile,
-            File(description="ВКР в формате DOCX; не более 20 МиБ"),
+            File(description="ВКР в формате DOCX или PDF; не более 20 МиБ"),
         ],
         guidelines: Annotated[
             UploadFile,
@@ -188,7 +203,7 @@ def create_app(
     ) -> CheckResponse:
         """сохраняет файлы и ставит новую проверку в очередь со статусом queued"""
         thesis_content = await _read_limited(thesis, "thesis")
-        thesis_filename = _validate_docx(thesis.filename, thesis_content, "thesis")
+        thesis_filename = _validate_thesis(thesis.filename, thesis_content)
         guidelines_content = await _read_limited(guidelines, "guidelines")
         if guidelines.filename and Path(guidelines.filename).suffix.lower() == ".pdf":
             guidelines_filename = _validate_pdf(guidelines.filename, guidelines_content)
