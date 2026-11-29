@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 __all__ = [
     "AnnotationError",
@@ -31,6 +31,7 @@ __all__ = [
     "AnnotationResult",
     "Granularity",
     "SummaryMode",
+    "UncheckedRule",
     "UnplacedFinding",
     "block_id_of",
     "code_of",
@@ -188,6 +189,25 @@ class UnplacedFinding:
 
 
 @dataclass(frozen=True)
+class UncheckedRule:
+    """Правило, которое автоматически не проверялось в этом разборе.
+
+    Это не находка: подсвечивать нечего, поэтому ``unchecked`` уходят в сводку
+    отдельным списком. ``reason`` — ``'format_limit'`` (формат не хранит
+    свойство) или ``'no_objects'`` (в документе нечего проверять); ``name`` —
+    человеческое название правила, ``text`` — формулировка из
+    ``rule_engine.verification.unchecked_hint`` (общий источник для отчёта и
+    аннотации, чтобы текст не расходился).
+    """
+
+    rule_id: str
+    name: str
+    reason: str = "format_limit"
+    code: str = ""
+    text: str = ""
+
+
+@dataclass(frozen=True)
 class AnnotationOptions:
     """Параметры аннотации, общие для DOCX и PDF.
 
@@ -248,6 +268,10 @@ class AnnotationResult:
     комментарий; ``unplaced`` — находки, ушедшие в сводку. Инвариант:
     ``findings_anchored + findings_unplaced == findings_total``; ``losses``
     показывает, сколько находок потеряно, и должен быть нулём.
+
+    ``kind_counts`` — счётчики находок по типу (``error``/``warning``/
+    ``advice``), ``unchecked`` — правила, которые в этом разборе не
+    проверялись (они не находки и в ``findings_total`` не входят).
     """
 
     out_path: str
@@ -258,9 +282,35 @@ class AnnotationResult:
     groups: List[AnnotationGroup] = field(default_factory=list)
     unplaced: List[UnplacedFinding] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    kind_counts: Dict[str, int] = field(default_factory=dict)
+    unchecked: List[UncheckedRule] = field(default_factory=list)
+    parse_mode: str = ""
 
     def __post_init__(self) -> None:
         self.out_path = text_value(self.out_path)
+        self.kind_counts = {
+            text_value(kind): int(count) for kind, count in (self.kind_counts or {}).items()
+        }
+
+    @property
+    def error_count(self) -> int:
+        """Сколько находок-ошибок попало в аннотацию."""
+        return int(self.kind_counts.get("error", 0))
+
+    @property
+    def warning_count(self) -> int:
+        """Сколько находок-предупреждений попало в аннотацию."""
+        return int(self.kind_counts.get("warning", 0))
+
+    @property
+    def advice_count(self) -> int:
+        """Сколько находок-советов попало в аннотацию."""
+        return int(self.kind_counts.get("advice", 0))
+
+    @property
+    def unchecked_count(self) -> int:
+        """Сколько правил не проверялось автоматически."""
+        return len(self.unchecked)
 
     @property
     def losses(self) -> int:

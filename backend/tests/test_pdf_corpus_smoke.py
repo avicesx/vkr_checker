@@ -107,7 +107,7 @@ def test_real_vkr_pdf_is_checked_with_profile_ruleset(
     }
     assert failed_ids <= {violation.rule_id for violation in report.violations}
     assert report.passed == (
-        not any(violation.severity == "error" for violation in report.violations)
+        not any(violation.kind == "error" for violation in report.violations)
     )
 
     number_check = assessments["page_number_position"]

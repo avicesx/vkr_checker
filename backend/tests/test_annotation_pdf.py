@@ -175,11 +175,14 @@ def _violation(
     severity: str = "warning",
     message: str = "Нарушено оформление заголовка.",
     page: int = 1,
+    evidence: str = "exact",
+    kind: str = "",
 ) -> SimpleNamespace:
     """Нарушение в форме ``rule_engine.findings.Violation``."""
-    return SimpleNamespace(
+    item = SimpleNamespace(
         code=code,
         severity=severity,
+        evidence=evidence,
         message=message,
         quote="Требование.",
         expected_text="Ожидается так.",
@@ -191,6 +194,9 @@ def _violation(
             section_idx=0,
         ),
     )
+    if kind:
+        item.kind = kind
+    return item
 
 
 def _annotations(path: Path) -> List[Tuple[int, str, dict]]:
@@ -226,10 +232,15 @@ def _write(
     *,
     page_count: int,
     options: Optional[AnnotationOptions] = None,
+    assessments: Sequence[Any] = (),
 ):
-    """Прогон писателя напрямую: разбор и нарушения передаются объектами."""
+    """Прогон писателя напрямую: разбор, нарушения и оценки передаются объектами."""
     document = _document(blocks, page_count)
-    parsed = SimpleNamespace(document=document, violations=list(violations))
+    parsed = SimpleNamespace(
+        document=document,
+        violations=list(violations),
+        assessments=list(assessments),
+    )
     return pdf_writer.write(str(src), str(out), parsed=parsed, options=options)
 
 
@@ -1018,7 +1029,7 @@ REAL_CASES = [
         "2_Смолина_Е_П_РИ_420943_Пояснительная_записка_к_ВКР_1.pdf",
         52,
         375,
-        122,
+        123,
         2,
     ),
     (
@@ -1100,9 +1111,18 @@ def test_acceptance_real_pdf_is_annotated_without_loss(
     if page_level:
         assert page_notes
         assert all(
-            item[2]["content"].startswith(("Ошибка.", "Замечание.", "Информация."))
+            item[2]["content"].startswith(("Ошибка.", "Предупреждение.", "Совет."))
             for item in page_notes
         )
+    if name.startswith("2_Смолина"):
+        # Смолина: pdf_only — оба правила разрывов страниц не проверяются,
+        # поэтому у сводки есть второй блок, а подсветки красные и жёлтые.
+        content = summary[0][2]["content"]
+        assert "Не проверено в PDF: 30 правил" in content
+        assert "Формат не позволяет" in content
+        assert "В документе нечего проверять" in content
+        assert result.unchecked_count == 30
+        assert set(_highlight_colors(out)) == {(1.0, 0.0, 0.0), (1.0, 0.62, 0.0)}
 
     reparsed = parse_pdf(out)
     assert len(reparsed.blocks) == blocks
@@ -1215,3 +1235,91 @@ def test_locator_real_toc_entries_stay_on_outline_lines() -> None:
     finally:
         pdf.close()
 
+
+
+def _highlight_colors(path: Path) -> List[Tuple[float, float, float]]:
+    """Цвета подсветок в порядке добавления: ``stroke`` каждой Highlight."""
+    pdf = pymupdf.open(str(path))
+    try:
+        colors: List[Tuple[float, float, float]] = []
+        for page in pdf:
+            for annot in page.annots() or []:
+                if annot.type[1] == "Highlight":
+                    colors.append(tuple(round(value, 2) for value in annot.colors["stroke"]))
+        return colors
+    finally:
+        pdf.close()
+
+
+def _assessment(rule_id: str, code: str, status: str = "not_assessed") -> SimpleNamespace:
+    """Оценка правила в форме ``RuleCheckReport.assessments``."""
+    return SimpleNamespace(rule_id=rule_id, code=code, status=status)
+
+
+def test_writer_colors_highlights_by_finding_kind(tmp_path: Path) -> None:
+    """Цвет подсветки — по типу: ошибка красная, предупреждение жёлтое, совет голубой."""
+    src = _build_pdf(
+        tmp_path / "kinds.pdf",
+        [["Error block body", "Warning block body", "Advice block body", "Measured block body"]],
+    )
+    pdf = pymupdf.open(str(src))
+    try:
+        lines = _page_lines(pdf, 0)
+        blocks = [_paragraph(_block(index + 1), 1, [lines[index][0]]) for index in range(4)]
+    finally:
+        pdf.close()
+    violations = [
+        _violation(_block(1), severity="error"),
+        _violation(_block(2), severity="warning"),
+        _violation(_block(3), severity="info"),
+        _violation(_block(4), severity="warning", evidence="measured"),
+    ]
+    out = tmp_path / "kinds.annotated.pdf"
+    result = _write(src, out, blocks, violations, page_count=1)
+
+    assert result.kind_counts == {"error": 1, "warning": 2, "advice": 1}
+    assert _highlight_colors(out) == [
+        (1.0, 0.0, 0.0),
+        (1.0, 0.62, 0.0),
+        (0.68, 0.85, 0.95),
+        (1.0, 0.62, 0.0),
+    ]
+    assert pdf_writer.KIND_COLORS["advice"] == (0.68, 0.85, 0.95)
+
+
+def test_writer_adds_unchecked_block_to_summary_without_highlight(tmp_path: Path) -> None:
+    """Непроверенные правила идут только в сводку: подсветки у них нет."""
+    src = _build_pdf(tmp_path / "unchecked.pdf", [["Body line for annotation"]])
+    pdf = pymupdf.open(str(src))
+    try:
+        line = _page_lines(pdf, 0)[0][0]
+        blocks = [_paragraph(_block(1), 1, [line])]
+    finally:
+        pdf.close()
+    violations = [
+        _violation(_block(1), severity="error"),
+        _violation(None, code="margin", message="Поля страницы неверные.", page=1),
+    ]
+    out = tmp_path / "unchecked.annotated.pdf"
+    result = _write(
+        src,
+        out,
+        blocks,
+        violations,
+        page_count=1,
+        assessments=[
+            _assessment("microtypography_prose", "microtypography"),
+            _assessment("caption_numbering_tables", "caption_numbering"),
+        ],
+    )
+
+    assert result.unchecked_count == 2
+    assert {entry.reason for entry in result.unchecked} == {"format_limit", "no_objects"}
+    assert result.kind_counts == {"error": 1, "warning": 1, "advice": 0}
+    annots = _annotations(out)
+    assert [kind for _, kind, _ in annots] == ["Highlight", "Text"]
+    summary = annots[1][2]["content"]
+    assert summary.startswith("Замечания без точного места: 1 из 2")
+    assert "Не проверено в PDF: 2 правила" in summary
+    assert "Формат не позволяет: микротипографика прозы" in summary
+    assert "В документе нечего проверять: нумерация подписей" in summary

@@ -22,9 +22,17 @@ from parser.core.schema import (
 )
 from rule_engine.findings import (
     Confidence,
+    FindingKind,
     RuleAssessment,
     RuleCheckReport,
     Violation as RuleViolation,
+)
+from rule_engine.verification import (
+    UncheckedReason,
+    UnknownRuleEvidenceError,
+    unchecked_hint,
+    unchecked_label,
+    unchecked_reason,
 )
 
 
@@ -85,18 +93,27 @@ class Violation(BaseModel):
     )
     category: ReportCategory
     severity: ReportSeverity
+    kind: FindingKind = Field(
+        default="error",
+        description="Тип замечания: error, warning (измерено) или advice",
+    )
     location: ViolationLocation
     locations: list[ViolationLocation] = Field(default_factory=list)
     description: str
     recommendation: str
     source: str
+    visual_id: Optional[str] = Field(
+        default=None,
+        description="Идентификатор визуального объекта для технической строки",
+    )
 
 
 class ViolationGroup(BaseModel):
-    """нарушения одной категории отчёта"""
+    """замечания одного типа и одной категории отчёта"""
 
     category: ReportCategory
     title: str
+    kind: FindingKind = "error"
     violations: list[Violation] = Field(default_factory=list)
 
 
@@ -119,11 +136,35 @@ class NotAssessedRule(BaseModel):
     confidence: Confidence = "medium"
 
 
+class UncheckedRule(BaseModel):
+    """правило, не проверенное автоматически, с человеческой причиной
+
+    ``reason_kind`` отделяет предел формата (``format_limit``: PDF не хранит
+    свойство) от отсутствия объектов (``no_objects``: в документе нечего
+    проверять). ``reason`` — готовый текст из ``rule_engine.verification``.
+    """
+
+    rule_id: str
+    code: str
+    reason_kind: UncheckedReason
+    reason: str
+    observed_text: str = ""
+    confidence: Confidence = "medium"
+
+
 class ReportCoverage(BaseModel):
-    """сводка покрытия: сколько правил проверено, выполнено и не оценено
+    """сводка покрытия и типов замечаний
 
     Нарушения в отчёт попадают из ``RuleCheckReport.violations``, а оценки
     отвечают только за этот блок: ``not_assessed`` не превращается в нарушение.
+
+    ``errors``/``warnings``/``advice`` считают находки движка правил по типу
+    (ошибка, измеренное предупреждение, совет), а ``unchecked`` — число правил,
+    которые не удалось проверить автоматически. Аномалии парсера в эти счётчики
+    не входят: они остаются в ``groups`` и ``summary``, а их количество
+    показывают ``rule_findings`` и ``parser_findings``. Поля
+    ``failed``/``not_assessed``/``not_assessed_rules`` сохранены для обратной
+    совместимости схемы отчёта.
     """
 
     rules_assessed: int = Field(default=0, ge=0)
@@ -131,12 +172,26 @@ class ReportCoverage(BaseModel):
     failed: int = Field(default=0, ge=0)
     not_assessed: int = Field(default=0, ge=0)
     not_assessed_rules: list[NotAssessedRule] = Field(default_factory=list)
+    errors: int = Field(default=0, ge=0)
+    warnings: int = Field(default=0, ge=0)
+    advice: int = Field(default=0, ge=0)
+    unchecked: int = Field(default=0, ge=0)
+    unchecked_rules: list[UncheckedRule] = Field(default_factory=list)
+    rule_findings: int = Field(
+        default=0, ge=0, description="Замечания движка правил, вошедшие в типы"
+    )
+    parser_findings: int = Field(
+        default=0,
+        ge=0,
+        description="Аномалии парсера, которые не входят в типы замечаний",
+    )
+    parse_mode: str = "docx_only"
 
 
 class ViolationReport(BaseModel):
     """отчёт для страницы результата или скачивания в Markdown"""
 
-    schema_version: str = "1.0"
+    schema_version: str = "2.0"
     document_name: str
     generated_at: datetime
     summary: ViolationSummary
@@ -145,11 +200,28 @@ class ViolationReport(BaseModel):
 
     def to_markdown(self) -> str:
         """формирует отчёт в Markdown для скачивания"""
+        unchecked_kinds = len(_unique_labels(self.coverage.unchecked_rules))
         lines = [
             f"# Отчёт о нарушениях: {_escape_markdown(self.document_name)}",
             "",
             f"- Дата формирования: {self.generated_at.isoformat()}",
-            f"- Всего нарушений: {self.summary.total_violations}",
+            (
+                f"- Всего нарушений: {self.summary.total_violations} — "
+                f"движок правил: {self.coverage.rule_findings}, "
+                f"замечания парсера: {self.coverage.parser_findings}"
+            ),
+            (
+                "- Типы замечаний: "
+                f"ошибки — {self.coverage.errors}, "
+                f"предупреждения — {self.coverage.warnings}, "
+                f"советы — {self.coverage.advice}"
+            ),
+            (
+                f"- Не проверено автоматически: {self.coverage.unchecked} "
+                f"{_plural(self.coverage.unchecked, 'правило', 'правила', 'правил')} "
+                f"({unchecked_kinds} "
+                f"{_plural(unchecked_kinds, 'вид', 'вида', 'видов')} требований)"
+            ),
             (
                 "- Критичность: "
                 f"критические — {self.summary.critical}, "
@@ -164,37 +236,25 @@ class ViolationReport(BaseModel):
                 f"не оценено — {self.coverage.not_assessed}"
             ),
         ]
-        if self.coverage.not_assessed_rules:
-            lines.append(
-                "- Не оценены: "
-                + ", ".join(
-                    _escape_markdown(item.rule_id)
-                    for item in self.coverage.not_assessed_rules
-                )
-            )
-        if not self.groups:
-            lines.extend(["", "Нарушений не найдено."])
-            return "\n".join(lines) + "\n"
 
-        for group in self.groups:
-            lines.extend(["", f"## {_category_title(group.category)}"])
-            for violation in group.violations:
-                if violation.count > 1 and violation.rule_id:
-                    lines.extend(_format_grouped_violation(violation))
-                    continue
-                location = _format_location(violation.location)
-                lines.extend(
-                    [
-                        "",
-                        (
-                            f"### [{violation.severity.value.upper()}] "
-                            f"{_escape_markdown(violation.id)}"
-                        ),
-                        f"- Место: {location}",
-                        f"- Описание: {_escape_markdown(violation.description)}",
-                        f"- Рекомендация: {_escape_markdown(violation.recommendation)}",
-                    ]
-                )
+        for kind, title, empty_text in _KIND_SECTIONS:
+            lines.extend(["", f"## {title}"])
+            kind_groups = [group for group in self.groups if group.kind == kind]
+            if not kind_groups:
+                lines.append(empty_text)
+                continue
+            number = 0
+            for group in kind_groups:
+                lines.extend(["", f"### {_category_title(group.category)}"])
+                for violation in group.violations:
+                    number += 1
+                    if violation.count > 1 and violation.rule_id:
+                        lines.extend(_format_grouped_violation(violation, number))
+                        continue
+                    lines.extend(_format_single_violation(violation, number))
+
+        lines.extend(["", "## Не проверено"])
+        lines.extend(_format_unchecked_section(self.coverage))
         return "\n".join(lines) + "\n"
 
 
@@ -529,6 +589,26 @@ _MICROTYPOGRAPHY_ORDER = tuple(_MICROTYPOGRAPHY_LABELS)
 _GROUP_EXAMPLE_EXCERPT = 80
 _TABLE_BLOCK_RE = re.compile(r"^tbl_(\d+)_")
 
+#: Тип замечания для аномалий парсера: критичность — это серьёзность, а не
+#: достоверность, поэтому шкала сводится к трём типам находок.
+_PARSER_KIND_BY_SEVERITY: dict[ReportSeverity, FindingKind] = {
+    ReportSeverity.CRITICAL: "error",
+    ReportSeverity.HIGH: "error",
+    ReportSeverity.MEDIUM: "warning",
+    ReportSeverity.LOW: "advice",
+}
+
+#: Порядок и заголовки четырёх разделов Markdown-отчёта.
+_KIND_SECTIONS: tuple[tuple[FindingKind, str, str], ...] = (
+    ("error", "Нарушения", "Нарушений не найдено."),
+    (
+        "warning",
+        "Предупреждения",
+        "Предупреждений нет.",
+    ),
+    ("advice", "Советы", "Советов нет."),
+)
+
 _DEFAULT_DETAILS = (
     ReportCategory.FORMATTING,
     ReportSeverity.MEDIUM,
@@ -597,16 +677,19 @@ def build_violation_report(
         excerpt: Optional[str] = None,
         source: str = "parser",
         location: Optional[ViolationLocation] = None,
+        visual_id: Optional[str] = None,
     ) -> None:
         violations.append(
             Violation(
                 id=violation_id,
                 category=category,
                 severity=severity,
+                kind=_PARSER_KIND_BY_SEVERITY[severity],
                 location=location or _location(blocks, block_id, page, excerpt),
                 description=description,
                 recommendation=recommendation,
                 source=source,
+                visual_id=visual_id,
             )
         )
 
@@ -697,6 +780,7 @@ def build_violation_report(
     for visual_id in anomalies.uncaptioned_visual_ids:
         _add_visual_issue(
             add,
+            document,
             document.visuals.get(visual_id),
             visual_id,
             "uncaptioned-visual",
@@ -772,11 +856,12 @@ def build_violation_report(
         ]
         violations.extend(_group_rule_violations(engine_violations))
 
+    mode = getattr(document, "parse_mode", "docx_only")
     return _create_report(
         document.meta.filename,
         violations,
         generated_at or datetime.now(timezone.utc),
-        _build_coverage(assessments),
+        _build_coverage(assessments, violations, mode),
     )
 
 
@@ -802,6 +887,7 @@ def _build_rule_violation(
         found=found,
         category=category,
         severity=severity,
+        kind=rule_violation.kind,
         location=_engine_location(blocks, rule_violation),
         description=_engine_description(rule_violation),
         recommendation=recommendation,
@@ -936,25 +1022,68 @@ def _table_range_label(locations: Iterable[ViolationLocation]) -> Optional[str]:
 
 def _format_group_example(location: ViolationLocation) -> str:
     """форматирует один адрес группы для строки примеров в Markdown"""
-    if location.block_id:
-        example = location.block_id
-        if location.page_start is not None:
-            example += f" (стр. {location.page_start})"
+    parts: list[str] = []
+    if location.page_start is not None:
+        parts.append(f"стр. {location.page_start}")
     elif location.section_idx is not None:
-        example = f"секция {location.section_idx}"
-    elif location.page_start is not None:
-        example = f"стр. {location.page_start}"
-    else:
-        example = "весь документ"
+        parts.append("раздел документа")
     if location.text_excerpt:
         excerpt = location.text_excerpt
         if len(excerpt) > _GROUP_EXAMPLE_EXCERPT:
             excerpt = f"{excerpt[: _GROUP_EXAMPLE_EXCERPT - 3]}..."
-        example += f": «{_escape_markdown(excerpt)}»"
-    return example
+        parts.append(f"«{_escape_markdown(excerpt)}»")
+    return ", ".join(parts) or "весь документ"
 
 
-def _format_grouped_violation(violation: Violation) -> list[str]:
+_SEVERITY_TITLES = {
+    ReportSeverity.CRITICAL: "критическое",
+    ReportSeverity.HIGH: "высокое",
+    ReportSeverity.MEDIUM: "среднее",
+    ReportSeverity.LOW: "низкое",
+}
+
+_TECHNICAL_BLOCK_LIMIT = 5
+
+
+def _format_technical(violation: Violation) -> str:
+    """одна техническая строка с идентификаторами для инженера"""
+    parts = []
+    if violation.rule_id:
+        parts.append(f"правило `{_escape_markdown(violation.rule_id)}`")
+    else:
+        parser_id = violation.id
+        if violation.visual_id and parser_id.endswith(f":{violation.visual_id}"):
+            parser_id = parser_id[: -(len(violation.visual_id) + 1)]
+        parts.append(f"замечание парсера `{_escape_markdown(parser_id)}`")
+    blocks: list[str] = []
+    for location in [violation.location, *violation.locations]:
+        block_id = location.block_id
+        if block_id and block_id not in blocks:
+            blocks.append(block_id)
+    if blocks:
+        shown = ", ".join(f"`{_escape_markdown(block)}`" for block in blocks[:5])
+        if len(blocks) > _TECHNICAL_BLOCK_LIMIT:
+            shown += f" … (всего {len(blocks)})"
+        parts.append(("блок " if len(blocks) == 1 else "блоки ") + shown)
+    if violation.visual_id:
+        parts.append(f"объект `{_escape_markdown(violation.visual_id)}`")
+    return "- Технически: " + ", ".join(parts)
+
+
+def _format_single_violation(violation: Violation, number: int) -> list[str]:
+    """запись об одной находке с человеческим заголовком"""
+    return [
+        "",
+        f"#### Нарушение {number}",
+        f"- Критичность: {_SEVERITY_TITLES[violation.severity]}",
+        f"- Место: {_format_location(violation.location)}",
+        f"- Описание: {_escape_markdown(violation.description)}",
+        f"- Рекомендация: {_escape_markdown(violation.recommendation)}",
+        _format_technical(violation),
+    ]
+
+
+def _format_grouped_violation(violation: Violation, number: int) -> list[str]:
     """формирует компактную Markdown-запись для группы однотипных нарушений"""
     limit = (
         _GROUP_TYPOGRAPHY_EXAMPLES_LIMIT
@@ -968,19 +1097,21 @@ def _format_grouped_violation(violation: Violation) -> list[str]:
     table_label = _table_range_label(violation.locations)
     subtype_summary = _microtypography_summary(violation.found)
     details = [item for item in (table_label, subtype_summary) if item]
-    summary = f"{violation.rule_id} — {violation.count} нарушений"
+    summary = (
+        f"{violation.count} "
+        f"{_plural(violation.count, 'нарушение', 'нарушения', 'нарушений')}"
+    )
     if details:
         summary += f" ({', '.join(details)})"
     if example_text:
         summary += f", напр. {example_text}"
     return [
         "",
-        (
-            f"### [{violation.severity.value.upper()}] "
-            f"{_escape_markdown(violation.rule_id or violation.id)}"
-        ),
+        f"#### Нарушение {number}",
+        f"- Критичность: {_SEVERITY_TITLES[violation.severity]}",
         f"- {summary}",
         f"- Рекомендация: {_escape_markdown(violation.recommendation)}",
+        _format_technical(violation),
     ]
 
 
@@ -1017,10 +1148,76 @@ def _engine_location(
     )
 
 
-def _build_coverage(assessments: Iterable[RuleAssessment]) -> ReportCoverage:
-    """считает покрытие правил по оценкам движка"""
+def _unchecked_rule(item: RuleAssessment, mode: str) -> UncheckedRule:
+    """описывает непроверенное правило причиной и готовым текстом.
+
+    Если правило отсутствует в матрице достоверности, причина не выдумывается:
+    текст явно говорит, что запись отсутствует, и что требование нужно
+    проверить вручную. Молчаливая подмена причины ``no_objects`` выглядела бы
+    как штатное объяснение, хотя матрица о правиле ничего не знает.
+    """
+    reason_kind: UncheckedReason = "no_objects"
+    matrix_gap = False
+    fallback_reason = (
+        "причина не описана в матрице достоверности — проверьте требование "
+        "вручную"
+    )
+    try:
+        reason_kind = unchecked_reason(item.rule_id, mode, code=item.code)
+    except ValueError:
+        reason_kind = "format_limit"
+        matrix_gap = True
+    except UnknownRuleEvidenceError:
+        reason_kind = "no_objects"
+        matrix_gap = True
+    try:
+        reason = unchecked_hint(
+            item.rule_id, mode, reason=reason_kind, code=item.code
+        ).manual_check
+    except (UnknownRuleEvidenceError, ValueError):
+        matrix_gap = True
+        reason = fallback_reason
+    if matrix_gap:
+        reason = fallback_reason
+    return UncheckedRule(
+        rule_id=item.rule_id,
+        code=item.code,
+        reason_kind=reason_kind,
+        reason=reason,
+        observed_text=item.observed_text,
+        confidence=item.confidence,
+    )
+
+
+def _build_coverage(
+    assessments: Iterable[RuleAssessment],
+    violations: Iterable[Violation],
+    mode: str,
+) -> ReportCoverage:
+    """считает покрытие правил и типы замечаний движка.
+
+    ``errors``/``warnings``/``advice`` считают только находки движка правил:
+    аномалии парсера (скрытый текст, комментарии, отслеживаемые правки) — это
+    дефекты документа, а не вердикт нормоконтроля, поэтому в типы замечаний
+    они не входят и остаются только в ``groups`` и ``summary``.
+    """
     items = list(assessments)
+    violation_items = list(violations)
     status_counts = Counter(item.status for item in items)
+    kind_counts: Counter[FindingKind] = Counter()
+    rule_findings = 0
+    parser_findings = 0
+    for violation in violation_items:
+        if violation.source == "rule_engine":
+            kind_counts[violation.kind] += violation.count
+            rule_findings += violation.count
+        else:
+            parser_findings += violation.count
+    unchecked_rules = [
+        _unchecked_rule(item, mode)
+        for item in items
+        if item.status == "not_assessed"
+    ]
     return ReportCoverage(
         rules_assessed=len(items),
         passed=status_counts["pass"],
@@ -1036,6 +1233,14 @@ def _build_coverage(assessments: Iterable[RuleAssessment]) -> ReportCoverage:
             for item in items
             if item.status == "not_assessed"
         ],
+        errors=kind_counts["error"],
+        warnings=kind_counts["warning"],
+        advice=kind_counts["advice"],
+        unchecked=len(unchecked_rules),
+        unchecked_rules=unchecked_rules,
+        rule_findings=rule_findings,
+        parser_findings=parser_findings,
+        parse_mode=mode,
     )
 
 
@@ -1074,8 +1279,46 @@ def _add_block_id_issues(
         )
 
 
+_VISUAL_KIND_LABELS = {
+    "raster_image": "рисунок",
+    "vector_shape": "рисунок",
+    "shape_group_canvas": "рисунок",
+    "smart_art": "рисунок",
+    "vml_legacy": "рисунок",
+    "chart": "диаграмма",
+    "ole_object": "объект",
+}
+
+
+def _visual_label(
+    document: ParsedDocxDocument,
+    visual: Optional[VisualObject],
+    visual_id: str,
+) -> str:
+    """человеческая подпись объекта: номер подписи или «рисунок без подписи»"""
+    entity = next(
+        (
+            item
+            for item in document.cross_ref_index.figures
+            if item.target_object_id == visual_id
+            or (
+                visual is not None
+                and visual.caption_block_id is not None
+                and item.caption_block_id == visual.caption_block_id
+            )
+        ),
+        None,
+    )
+    if entity is not None:
+        word = "таблица" if entity.entity_type == "table" else "рисунок"
+        return f"{word} {entity.number_str}".strip()
+    kind = visual.visual_kind if visual is not None else None
+    return f"{_VISUAL_KIND_LABELS.get(kind, 'объект')} без подписи"
+
+
 def _add_visual_issue(
     add,
+    document: ParsedDocxDocument,
     visual: Optional[VisualObject],
     visual_id: str,
     rule_id: str,
@@ -1092,7 +1335,8 @@ def _add_visual_issue(
         recommendation,
         block_id=visual.parent_block_id if visual else None,
         page=visual.page_est if visual else None,
-        excerpt=f"Объект {visual_id}",
+        excerpt=_visual_label(document, visual, visual_id),
+        visual_id=visual_id,
     )
 
 
@@ -1142,18 +1386,21 @@ def _create_report(
     generated_at: datetime,
     coverage: ReportCoverage,
 ) -> ViolationReport:
-    """группирует нарушения и рассчитывает сводные показатели"""
-    grouped: dict[ReportCategory, list[Violation]] = {}
+    """группирует замечания по типу и категории, считает сводные показатели"""
+    grouped: dict[tuple[FindingKind, ReportCategory], list[Violation]] = {}
     for violation in violations:
-        grouped.setdefault(violation.category, []).append(violation)
+        grouped.setdefault((violation.kind, violation.category), []).append(violation)
     groups = [
         ViolationGroup(
+            kind=kind,
             category=category,
             title=_category_title(category),
             violations=items,
         )
-        for category, items in grouped.items()
+        for (kind, category), items in grouped.items()
     ]
+    kind_order = {kind: index for index, (kind, _, _) in enumerate(_KIND_SECTIONS)}
+    groups.sort(key=lambda group: kind_order[group.kind])
     severity_counts: Counter[ReportSeverity] = Counter()
     for item in violations:
         severity_counts[item.severity] += item.count
@@ -1220,6 +1467,79 @@ def _location(
     )
 
 
+def _unique_labels(rules: Iterable[UncheckedRule]) -> list[str]:
+    """короткие названия объектов проверки без повторов, в порядке правил"""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for rule in rules:
+        label = unchecked_label(rule.rule_id, code=rule.code)
+        if label not in seen:
+            seen.add(label)
+            labels.append(label)
+    return labels
+
+
+def _numbered(labels: list[str]) -> str:
+    """нумерует список для фразы «проверьте вручную»"""
+    return "; ".join(f"{index}) {label}" for index, label in enumerate(labels, 1))
+
+
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    """согласует существительное с числом: 1 правило, 2 правила, 5 правил"""
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return few
+    return many
+
+
+def _format_unchecked_section(coverage: ReportCoverage) -> list[str]:
+    """человеческий блок «Не проверено» с разбиением причин"""
+    rules = coverage.unchecked_rules
+    if not rules:
+        return ["Все правила удалось проверить автоматически."]
+    kinds = len(_unique_labels(rules))
+    lines = [
+        f"Не проверено автоматически: {coverage.unchecked} "
+        f"{_plural(coverage.unchecked, 'правило', 'правила', 'правил')} "
+        f"({kinds} {_plural(kinds, 'вид', 'вида', 'видов')} требований)."
+    ]
+    format_limit = [rule for rule in rules if rule.reason_kind == "format_limit"]
+    no_objects = [rule for rule in rules if rule.reason_kind == "no_objects"]
+    if format_limit:
+        labels = _unique_labels(format_limit)
+        if coverage.parse_mode in ("pdf_only", "docx_pdf"):
+            intro = "В PDF нельзя проверить"
+            advice = "загрузите DOCX для полной проверки или проверьте вручную"
+        else:
+            intro = "В выбранном формате нельзя проверить"
+            advice = "проверьте вручную"
+        lines.extend(
+            [
+                "",
+                f"{intro} следующие пункты — {advice}: {_numbered(labels)}.",
+            ]
+        )
+    if no_objects:
+        labels = _unique_labels(no_objects)
+        lines.extend(
+            [
+                "",
+                (
+                    "В документе нет объектов для проверки — проверьте вручную: "
+                    f"{_numbered(labels)}."
+                ),
+            ]
+        )
+    lines.extend(["", "Технически:"])
+    for rule in rules:
+        lines.append(
+            f"- правило `{_escape_markdown(rule.rule_id)}` — "
+            f"{_escape_markdown(rule.reason)}"
+        )
+    return lines
+
+
 def _category_title(category: ReportCategory) -> str:
     """возвращает отображаемое название категории"""
     return _CATEGORY_TITLES[category]
@@ -1239,13 +1559,11 @@ def _format_location(location: ViolationLocation) -> str:
             parts.append(f"стр. {location.page_start}–{location.page_end}")
         else:
             parts.append(f"стр. {location.page_start}")
-    if location.block_id:
-        parts.append(f"блок `{_escape_markdown(location.block_id)}`")
-    if location.section_idx is not None:
-        parts.append(f"секция {location.section_idx}")
+    if location.section_idx is not None and location.page_start is None:
+        parts.append("раздел документа")
     if location.text_excerpt:
         parts.append(f"«{_escape_markdown(location.text_excerpt)}»")
-    return ", ".join(parts) or "место не определено парсером"
+    return ", ".join(parts) or "весь документ"
 
 
 def _escape_markdown(value: str) -> str:

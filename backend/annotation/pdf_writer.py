@@ -6,16 +6,19 @@
 
 * прямоугольники берутся у ``PdfLocator`` — это может быть один блок, несколько
   страниц разорванного абзаца или строка оглавления;
-* цвет подсветки зависит от строгости: ``error`` — красный, ``warning`` —
-  оранжевый, ``info`` — жёлтый;
+* цвет подсветки зависит от типа находки: ``error`` — красный, ``warning`` —
+  жёлтый, ``advice`` — светло-голубой;
 * текст аннотации собирает ``annotation.text`` (первая находка группы получает
   полный шаблон, остальные — нумерованные краткие блоки);
 * автор и инициалы берутся из ``AnnotationOptions``.
 
 Находки без адреса (документные проверки и неразрешимые ссылки) не теряются:
 сводка «Замечания без точного места: N из M» ставится одним Text-стикером на
-первой странице. Режим ``SummaryMode.INSERT_BLOCK`` для PDF не вставляет текст
-(это сдвинуло бы страницы) — стикер ставится в любом случае.
+первой странице. Второй блок той же сводки — «Не проверено в PDF: N правил»:
+правила, которые формат не позволяет проверить или в документе нечего
+проверять. Подсветки у них нет, только список. Режим
+``SummaryMode.INSERT_BLOCK`` для PDF не вставляет текст (это сдвинуло бы
+страницы) — стикер ставится в любом случае.
 
 Существующие аннотации автора: в режиме ``skip`` (по умолчанию) файл не
 аннотируется — он копируется без изменений, а в ``warnings`` попадает
@@ -54,13 +57,13 @@ from .models import (
     text_value,
 )
 from .pdf_locator import PdfLocator
-from .summary import build_unplaced_summary
-from .text import format_group_comment
+from .summary import build_unplaced_summary, collect_unchecked
+from .text import count_kinds, finding_kind, format_group_comment
 
 __all__ = [
+    "KIND_COLORS",
     "NO_TEXT_LAYER_WARNING",
     "PdfWriter",
-    "SEVERITY_COLORS",
     "WRITER",
     "write",
 ]
@@ -76,14 +79,16 @@ SIGNED_DOCUMENT_WARNING = (
     "в документе есть цифровая подпись: сохранение копии может её аннулировать"
 )
 
-#: Цвет подсветки по строгости находки — в долях RGB, как ждёт PyMuPDF.
-SEVERITY_COLORS: Dict[str, Tuple[float, float, float]] = {
+#: Цвет подсветки по типу находки — в долях RGB, как ждёт PyMuPDF.
+#: Ошибка — красный, предупреждение (в том числе измеренное) — жёлтый,
+#: совет — светло-голубой: на белом листе текст под ним остаётся читаемым.
+KIND_COLORS: Dict[str, Tuple[float, float, float]] = {
     "error": (1.0, 0.0, 0.0),
     "warning": (1.0, 0.62, 0.0),
-    "info": (1.0, 0.9, 0.2),
+    "advice": (0.68, 0.85, 0.95),
 }
-_DEFAULT_COLOR = SEVERITY_COLORS["warning"]
-_SEVERITY_RANK = {"info": 1, "warning": 2, "error": 3}
+_DEFAULT_COLOR = KIND_COLORS["warning"]
+_KIND_RANK = {"advice": 1, "warning": 2, "error": 3}
 #: Минимум символов текста на странице, чтобы считать её текстовой: одна-две
 #: цифры колонтитула или штампа скана текстового слоя не образуют.
 _MIN_TEXT_CHARS = 10
@@ -130,7 +135,10 @@ class PdfWriter:
         options = options or AnnotationOptions()
         source = str(src_path)
         target = str(out_path)
-        document_model, findings = _resolve_inputs(source, parsed, violations)
+        document_model, findings, assessments = _resolve_inputs(source, parsed, violations)
+        parse_mode = text_value(getattr(document_model, "parse_mode", "")).strip() or "pdf_only"
+        unchecked = collect_unchecked(assessments, parse_mode)
+        kind_counts = count_kinds(findings)
 
         pdf = pymupdf.open(source)
         try:
@@ -155,6 +163,9 @@ class PdfWriter:
                     findings_total=len(findings),
                     unplaced=unplaced,
                     warnings=[NO_TEXT_LAYER_WARNING],
+                    kind_counts=kind_counts,
+                    unchecked=list(unchecked),
+                    parse_mode=parse_mode,
                 )
 
             warnings: List[str] = []
@@ -229,7 +240,7 @@ class PdfWriter:
                         page_note_slot += 1
                     groups.append(group)
                     continue
-                color = SEVERITY_COLORS.get(_group_severity(group), _DEFAULT_COLOR)
+                color = KIND_COLORS.get(_group_kind(group), _DEFAULT_COLOR)
                 for page_index in sorted(per_page):
                     page = pdf[page_index]
                     annot = page.add_highlight_annot(per_page[page_index])
@@ -245,8 +256,14 @@ class PdfWriter:
                     comments_added += 1
                 groups.append(group)
 
-            payload = build_unplaced_summary(unplaced, grouping.findings_total, options)
-            if payload.has_unplaced:
+            payload = build_unplaced_summary(
+                unplaced,
+                grouping.findings_total,
+                options,
+                unchecked=unchecked,
+                parse_mode=parse_mode,
+            )
+            if payload.has_content:
                 page = pdf[0]
                 point = pymupdf.Point(
                     page.rect.x1 - _STICKER_MARGIN_PT,
@@ -274,6 +291,9 @@ class PdfWriter:
                 groups=groups,
                 unplaced=unplaced,
                 warnings=warnings,
+                kind_counts=kind_counts,
+                unchecked=list(unchecked),
+                parse_mode=parse_mode,
             )
             _save(pdf, source, target)
             return result
@@ -305,15 +325,22 @@ def write(
 # ----------------------------------------------------------------------
 def _resolve_inputs(
     src_path: str, parsed: Any, violations: Optional[Iterable[Any]]
-) -> Tuple[Any, List[Any]]:
-    """Достаёт разбор документа и список нарушений из того, что дал вызывающий.
+) -> Tuple[Any, List[Any], List[Any]]:
+    """Достаёт разбор документа, нарушения и оценки правил.
 
     Порядок: явные ``violations`` → ``parsed.violations`` → прогон движка по
     разбору. Разбор берётся из ``parsed.document`` (отчёт), из самого ``parsed``
-    (``ParsedDocument``) либо собирается из ``src_path``, если его нет.
+    (``ParsedDocument``) либо собирается из ``src_path``, если его нет. Оценки
+    (``assessments``) нужны для списка непроверенного: они приходят из отчёта
+    или из того же прогона движка, что и нарушения.
     """
     document = _document_of(parsed)
     findings: Optional[List[Any]] = None
+    assessments: List[Any] = []
+    if parsed is not None and not _is_document(parsed):
+        candidate = getattr(parsed, "assessments", None)
+        if candidate is not None:
+            assessments = list(candidate)
     if violations is not None:
         findings = list(violations)
     elif parsed is not None and not _is_document(parsed):
@@ -325,8 +352,10 @@ def _resolve_inputs(
         document = _parse_pdf_document(src_path)
 
     if findings is None:
-        findings = _run_default_engine(document)
-    return document, findings
+        report = _run_default_engine(document)
+        findings = list(getattr(report, "violations", None) or [])
+        assessments = list(getattr(report, "assessments", None) or [])
+    return document, findings, assessments
 
 
 def _document_of(parsed: Any) -> Any:
@@ -353,12 +382,11 @@ def _parse_pdf_document(src_path: str) -> Any:
     return parse_document(Path(src_path), mode="pdf_only")
 
 
-def _run_default_engine(document: Any) -> List[Any]:
+def _run_default_engine(document: Any) -> Any:
     """Прогон движка по базовому ruleset — когда нарушений не передали."""
     from rule_engine import DEFAULT_RULESET_PATH, RuleEngine, load_ruleset
 
-    report = RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
-    return list(getattr(report, "violations", None) or [])
+    return RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
 
 
 # ----------------------------------------------------------------------
@@ -471,13 +499,13 @@ def _same_rect(left: pymupdf.Rect, right: pymupdf.Rect) -> bool:
     )
 
 
-def _group_severity(group: AnnotationGroup) -> str:
-    """Строгость группы — самая тяжёлая строгость её находок."""
-    worst = "info"
+def _group_kind(group: AnnotationGroup) -> str:
+    """Тип подсветки группы — самый тяжёлый тип её находок."""
+    worst = "advice"
     for finding in group.findings:
-        severity = text_value(getattr(finding, "severity", "")).strip().lower()
-        if _SEVERITY_RANK.get(severity, 0) > _SEVERITY_RANK.get(worst, 0):
-            worst = severity
+        kind = finding_kind(finding)
+        if _KIND_RANK.get(kind, 0) > _KIND_RANK.get(worst, 0):
+            worst = kind
     return worst
 
 

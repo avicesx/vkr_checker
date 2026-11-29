@@ -412,10 +412,14 @@ def test_pdf_without_page_numbers_is_not_assessed(tmp_path: Path) -> None:
     assert number_check.confidence == "low"
     assert number_check.details["pages_with_number"] == 0
     assert number_check.details["threshold"] == max(3, PAGE_COUNT // 3)
-    # Отступ первой строки в pdf_only не оценивается (ненадежный источник),
-    # поэтому среди not_assessed обязательны отступ и положение номера страницы.
+    # Отступ первой строки в pdf_only измеряется геометрически (measured),
+    # поэтому он больше не попадает в not_assessed; положение номера — попадает.
     not_assessed_ids = [item.rule_id for item in report.not_assessed]
-    assert "indent_first_line" in not_assessed_ids
+    assert "indent_first_line" not in not_assessed_ids
+    indent_check = _assessment(report, "indent_first_line")
+    assert indent_check.status == "fail"
+    assert indent_check.evidence == "measured"
+    assert indent_check.confidence == "medium"
     assert "page_number_position" in not_assessed_ids
     assert report.summary.not_assessed_total == len(report.not_assessed)
 

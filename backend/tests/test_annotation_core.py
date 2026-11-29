@@ -29,13 +29,26 @@ from annotation.models import (
     AnnotationResult,
     Granularity,
     SummaryMode,
+    UncheckedRule,
     UnplacedFinding,
 )
-from annotation.summary import build_unplaced_summary, format_summary_line, summary_from_result
+from annotation.summary import (
+    FORMAT_LIMIT_LABEL,
+    NO_OBJECTS_LABEL,
+    build_unplaced_summary,
+    collect_unchecked,
+    format_summary_line,
+    format_unchecked_block,
+    summary_from_result,
+)
 from annotation.text import (
+    KIND_LABELS,
     cell_coordinates,
+    count_kinds,
+    finding_kind,
     format_group_comment,
     format_location,
+    kind_label,
     rule_name,
     truncate_comment,
 )
@@ -282,7 +295,7 @@ def test_severity_and_rule_name_in_header() -> None:
 
     item = violation(code="font", severity="warning", message="Сообщение.", block_id="p_1")
     group = AnnotationGroup(key="p_1", anchor_block_id="p_1", findings=(item,))
-    assert format_group_comment(group).startswith("Замечание. Шрифт текста\n")
+    assert format_group_comment(group).startswith("Предупреждение. Шрифт текста\n")
 
 
 def test_multiple_findings_are_numbered_and_brief_after_first() -> None:
@@ -317,10 +330,10 @@ def test_multiple_findings_are_numbered_and_brief_after_first() -> None:
     assert text.count("Ожидается:") == 1
     assert "Требование:" in text
     assert (
-        "\n\n2) Замечание. Шрифт текста\nВторая находка.\nФактически: Arial."
+        "\n\n2) Предупреждение. Шрифт текста\nВторая находка.\nФактически: Arial."
         "\nСтр. 2, таблица 1, строка 2, колонка 3" in text
     )
-    assert text.index("Первая находка.") < text.index("2) Замечание.")
+    assert text.index("Первая находка.") < text.index("2) Предупреждение.")
 
 
 def test_comment_is_truncated_to_limit_with_ellipsis() -> None:
@@ -494,3 +507,174 @@ def test_service_facade_maps_request_options() -> None:
     assert options.summary_mode is SummaryMode.INSERT_BLOCK
     assert options.max_comment_chars == 500
     assert options_from_mapping(None) == AnnotationOptions()
+
+
+# ----------------------------------------------------------------------
+# Типы находок и блок непроверенного
+# ----------------------------------------------------------------------
+def _assessment(rule_id: str, code: str, status: str = "not_assessed") -> SimpleNamespace:
+    """Оценка правила в той форме, в какой её отдаёт ``RuleCheckReport``."""
+    return SimpleNamespace(rule_id=rule_id, code=code, status=status)
+
+
+def test_kind_labels_counts_and_measured_findings() -> None:
+    """Тип находки читается из ``kind`` либо выводится из строгости и evidence."""
+    assert KIND_LABELS == {
+        "error": "Ошибка",
+        "warning": "Предупреждение",
+        "advice": "Совет",
+    }
+    findings = [
+        violation(severity="error"),
+        violation(severity="warning"),
+        violation(severity="info"),
+    ]
+    assert [finding_kind(item) for item in findings] == ["error", "warning", "advice"]
+    assert [kind_label(finding_kind(item)) for item in findings] == [
+        "Ошибка",
+        "Предупреждение",
+        "Совет",
+    ]
+    assert count_kinds(findings) == {"error": 1, "warning": 1, "advice": 1}
+    assert count_kinds([]) == {"error": 0, "warning": 0, "advice": 0}
+
+    measured = SimpleNamespace(severity="warning", evidence="measured")
+    assert finding_kind(measured) == "warning"
+    assert kind_label(finding_kind(measured)) == "Предупреждение"
+
+    explicit = SimpleNamespace(kind="advice", severity="error")
+    assert finding_kind(explicit) == "advice"
+
+
+def test_comment_header_marks_finding_kind() -> None:
+    """Шапка комментария называет тип: ошибка, предупреждение, совет."""
+    expected = {
+        "error": "Ошибка. Шрифт текста",
+        "warning": "Предупреждение. Шрифт текста",
+        "info": "Совет. Шрифт текста",
+    }
+    for severity, header in expected.items():
+        item = violation(code="font", severity=severity)
+        group = AnnotationGroup(key="p_1", anchor_block_id="p_1", findings=(item,))
+        assert format_group_comment(group).splitlines()[0] == header
+
+
+def test_collect_unchecked_uses_shared_reason_and_label() -> None:
+    """Непроверенное: причина и название берутся из движка, незнакомое пропускается."""
+    assessments = [
+        _assessment("microtypography_prose", "microtypography"),
+        _assessment("microtypography_nbsp", "microtypography"),
+        _assessment("caption_numbering_tables", "caption_numbering"),
+        _assessment("font", "font", status="fail"),
+        _assessment("no_such_rule", "no_such_rule"),
+    ]
+
+    entries = collect_unchecked(assessments, "pdf_only")
+
+    assert [entry.rule_id for entry in entries] == [
+        "microtypography_prose",
+        "microtypography_nbsp",
+        "caption_numbering_tables",
+    ]
+    assert [entry.reason for entry in entries] == [
+        "format_limit",
+        "format_limit",
+        "no_objects",
+    ]
+    assert entries[0].name == "микротипографика прозы"
+    assert entries[2].name == "нумерация подписей"
+    assert entries[0].text  # формулировка из unchecked_hint, без префикса
+    assert not entries[0].text.startswith("Не проверено")
+
+
+def test_collect_unchecked_deduplicates_rules_and_uses_human_labels() -> None:
+    """Повтор правила не дублируется, название берётся из реестра подписей."""
+    entries = collect_unchecked(
+        [
+            _assessment("font_table_cells", "font"),
+            _assessment("font_table_cells", "font"),
+            _assessment("font_table_min", "font"),
+        ],
+        "pdf_only",
+    )
+
+    assert len(entries) == 2
+    assert {entry.name for entry in entries} == {"шрифт в таблицах"}
+
+
+def test_unchecked_block_groups_reasons_and_omits_duplicate_names() -> None:
+    """Блок непроверенного: заголовок «в PDF» и две группы причин без повторов."""
+    entries = (
+        UncheckedRule("microtypography_prose", "микротипографика прозы", "format_limit"),
+        UncheckedRule("widow_control", "висячие строки", "format_limit"),
+        UncheckedRule("widow_control_body", "висячие строки", "format_limit"),
+        UncheckedRule("caption_numbering_tables", "нумерация подписей", "no_objects"),
+    )
+
+    text = format_unchecked_block(entries, "pdf_only")
+    lines = text.splitlines()
+
+    assert lines[0] == "Не проверено в PDF: 4 правила"
+    assert lines[1] == f"{FORMAT_LIMIT_LABEL}: микротипографика прозы; висячие строки"
+    assert lines[2] == f"{NO_OBJECTS_LABEL}: нумерация подписей"
+    assert text.count("висячие строки") == 1  # повтор названия не печатается
+
+
+def test_summary_contains_unchecked_block_without_unplaced() -> None:
+    """Непроверенное образует сводку даже без находок без точного места."""
+    entries = (
+        UncheckedRule("microtypography_prose", "микротипографика прозы", "format_limit"),
+        UncheckedRule("caption_numbering_tables", "нумерация подписей", "no_objects"),
+    )
+
+    payload = build_unplaced_summary([], 0, unchecked=entries, parse_mode="pdf_only")
+
+    assert payload.has_content
+    assert not payload.has_unplaced
+    assert payload.heading == "Не проверено в PDF: 2 правила"
+    assert payload.text.splitlines()[0] == payload.heading
+    assert FORMAT_LIMIT_LABEL in payload.text
+    assert NO_OBJECTS_LABEL in payload.text
+
+    result = AnnotationResult(
+        out_path="out.pdf",
+        unchecked=list(entries),
+        parse_mode="pdf_only",
+    )
+    from_result = summary_from_result(result)
+    assert from_result is not None
+    assert from_result.has_unchecked
+    assert "Не проверено в PDF" in from_result.text
+
+
+def test_summary_keeps_unplaced_first_then_unchecked() -> None:
+    """Порядок блоков: сначала находки без места, затем непроверенные правила."""
+    payload = build_unplaced_summary(
+        [UnplacedFinding(code="margin", message="Поля", page=1)],
+        5,
+        unchecked=[UncheckedRule("microtypography_prose", "микротипографика прозы")],
+        parse_mode="pdf_only",
+    )
+
+    text = payload.text
+    assert text.index("Замечания без точного места: 1 из 5") < text.index(
+        "Не проверено в PDF: 1 правило"
+    )
+    assert payload.heading == "Замечания без точного места: 1 из 5"
+
+
+def test_result_counts_by_kind_and_unchecked() -> None:
+    """Счётчики по типам и непроверенное не ломают инвариант отсутствия потерь."""
+    result = AnnotationResult(
+        out_path="out.pdf",
+        findings_anchored=6,
+        findings_total=6,
+        kind_counts={"error": 3, "warning": 1, "advice": 2},
+        unchecked=[UncheckedRule("microtypography_prose", "микротипографика прозы")],
+        parse_mode="pdf_only",
+    )
+
+    assert (result.error_count, result.warning_count, result.advice_count) == (3, 1, 2)
+    assert result.unchecked_count == 1
+    assert result.losses == 0
+    assert result.is_complete

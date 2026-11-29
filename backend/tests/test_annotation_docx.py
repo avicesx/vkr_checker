@@ -677,6 +677,17 @@ def test_real_document_table_mode(tmp_path: Path) -> None:
     assert result.findings_unplaced == 2
     assert result.is_complete
     assert len(comment_ids(out)) == 299
+    # Типы находок не смешиваются, а непроверенное живёт вторым блоком сводки.
+    assert result.kind_counts == {"error": 656, "warning": 121, "advice": 27}
+    assert result.unchecked_count == 17
+    summaries = [
+        comment.text
+        for comment in Document(str(out)).comments
+        if "Не проверено автоматически:" in comment.text
+    ]
+    assert len(summaries) == 1
+    assert "Замечания без точного места: 2 из 804" in summaries[0]
+    assert "В документе нечего проверять:" in summaries[0]
     # Дефект D-2: ни один диапазон не пустой (накрывает хотя бы один ``w:t``).
     assert empty_range_ids(out) == []
 
@@ -752,3 +763,64 @@ def test_real_document_reannotation_replace(tmp_path: Path) -> None:
     assert len(comment_ids(second)) == 299
     assert second_result.findings_total == 804
     assert second_result.is_complete
+
+
+# ------------------------------------------------- типы находок и непроверенное
+
+
+def test_writer_comment_header_names_finding_kind(tmp_path: Path) -> None:
+    """Шапка комментария DOCX называет тип: ошибка, предупреждение, совет."""
+    source = build_synthetic(tmp_path / "synthetic.docx")
+    out = tmp_path / "annotated.docx"
+    error = violation("font", block_p(1))
+    warning = violation("indent", block_p(2))
+    warning.severity = "warning"
+    advice = violation("heading_format", block_p(3))
+    advice.severity = "info"
+
+    result = write(
+        str(source),
+        str(out),
+        violations=[error, warning, advice],
+        options=AnnotationOptions(granularity=Granularity.BLOCK),
+    )
+
+    assert result.comments_added == 3
+    assert result.kind_counts == {"error": 1, "warning": 1, "advice": 1}
+    heads = [comment.text.splitlines()[0] for comment in Document(str(out)).comments]
+    assert heads == [
+        "Ошибка. Шрифт текста",
+        "Предупреждение. Отступ первой строки",
+        "Совет. Оформление заголовка",
+    ]
+
+
+def test_writer_places_unchecked_rules_in_summary_comment(tmp_path: Path) -> None:
+    """Непроверенные правила второго блока сводки; их не подсвечивают."""
+    source = build_synthetic(tmp_path / "synthetic.docx")
+    out = tmp_path / "annotated.docx"
+    parsed = SimpleNamespace(
+        violations=[violation("margin", no_address()), violation("font", block_p(1))],
+        assessments=[
+            SimpleNamespace(rule_id="microtypography_prose", code="microtypography", status="not_assessed"),
+            SimpleNamespace(rule_id="bibliography_format_article", code="bibliography_format", status="not_assessed"),
+        ],
+    )
+
+    result = write(str(source), str(out), parsed=parsed)
+
+    assert result.unchecked_count == 2
+    assert result.findings_unplaced == 1
+    assert result.comments_added == 2  # группа + сводка
+    texts = [comment.text for comment in Document(str(out)).comments]
+    summary = [text for text in texts if "Не проверено автоматически:" in text]
+    assert len(summary) == 1
+    assert "Замечания без точного места: 1 из 2" in summary[0]
+    assert "Не проверено автоматически: 2 правила" in summary[0]
+    # В DOCX формат ничего не скрывает: все непроверенные — «нечего проверять».
+    assert (
+        "В документе нечего проверять: микротипографика прозы; "
+        "оформление библиографии" in summary[0]
+    )
+    assert "Формат не позволяет" not in summary[0]
+    assert result.is_complete

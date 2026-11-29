@@ -147,10 +147,16 @@ from .checks.toc import _check_toc_rule
 from .checks.volume import _check_document_volume_rule
 from .findings import (
     DocumentRef,
+    EvidenceSource,
     RuleAssessment,
     RuleCheckReport,
     Violation,
     build_summary,
+)
+from .verification import (
+    VerificationContractError,
+    evidence_for,
+    violation_confidence,
 )
 from .rules import (
     AlignmentRule,
@@ -239,15 +245,51 @@ class RuleEngine:
         objects_checked = 0
         caption_ids = _caption_block_ids(document)
         contexts = _document_contexts(document, caption_ids)
+        mode = document.parse_mode
 
         for rule in self.ruleset.rules:
             handler = self._CHECKERS.get(type(rule))
             if handler is None:
                 continue
             rule_violations, checked, assessment = handler(rule, document, contexts)
-            violations.extend(rule_violations)
+            evidence = evidence_for(rule.rule_id, mode, code=rule.code)
+            if evidence == "none" and (rule_violations or assessment.status != "not_assessed"):
+                # Матрица говорит, что в этом режиме проверить нечего: чекер
+                # обязан вернуть not_assessed, иначе отчет противоречив.
+                raise VerificationContractError(
+                    f"Правило {rule.rule_id!r} в режиме {mode!r}: evidence='none', "
+                    f"но чекер вернул статус {assessment.status!r} "
+                    f"и {len(rule_violations)} нарушений"
+                )
+
+            confidence = violation_confidence(
+                rule.rule_id, evidence, code=rule.code
+            )
+            if evidence == "none":
+                violation_evidence: EvidenceSource = "none"
+            else:
+                violation_evidence = evidence
+            violations.extend(
+                violation.model_copy(
+                    update={
+                        "evidence": violation_evidence,
+                        "confidence": confidence,
+                    }
+                )
+                for violation in rule_violations
+            )
             objects_checked += checked
-            assessments.append(assessment)
+            assessments.append(
+                assessment.model_copy(
+                    update={
+                        "evidence": (
+                            "none"
+                            if assessment.status == "not_assessed"
+                            else violation_evidence
+                        ),
+                    }
+                )
+            )
 
         meta = document.meta
         total_pages = document.sections[-1].page_end_est if document.sections else 0
@@ -272,7 +314,7 @@ class RuleEngine:
             ),
             violations=violations,
             assessments=assessments,
-            passed=not any(violation.severity == "error" for violation in violations),
+            passed=not any(violation.kind == "error" for violation in violations),
         )
 
     def check_json_file(self, document_json_path: str | Path) -> RuleCheckReport:

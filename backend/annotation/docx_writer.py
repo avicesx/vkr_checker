@@ -101,13 +101,14 @@ from .models import (
     AnnotationOptions,
     AnnotationResult,
     SummaryMode,
+    UncheckedRule,
     UnplacedFinding,
     code_of,
     message_of,
     page_of,
 )
-from .summary import SummaryPayload, build_unplaced_summary
-from .text import format_group_comment
+from .summary import SummaryPayload, build_unplaced_summary, collect_unchecked
+from .text import count_kinds, format_group_comment
 
 __all__ = [
     "SUMMARY_HEADING_PREFIX",
@@ -366,7 +367,9 @@ class DocxWriter:
         options = options or AnnotationOptions()
         source = Path(src_path)
         target = Path(out_path)
-        findings = self._resolve_violations(source, parsed, violations)
+        findings, assessments = self._resolve_inputs(source, parsed, violations)
+        unchecked = collect_unchecked(assessments, "docx_only")
+        kind_counts = count_kinds(findings)
         locator = DocxLocator(str(source))
         document = locator.document
 
@@ -421,7 +424,7 @@ class DocxWriter:
             comments_added += 1
 
         summary_comments, summary_warning = self._place_summary(
-            locator, unplaced, grouping.findings_total, options, used
+            locator, unplaced, grouping.findings_total, options, used, unchecked
         )
         comments_added += summary_comments
         if summary_warning:
@@ -438,6 +441,9 @@ class DocxWriter:
             groups=placed,
             unplaced=unplaced,
             warnings=warnings,
+            kind_counts=kind_counts,
+            unchecked=list(unchecked),
+            parse_mode="docx_only",
         )
         if not result.is_complete:  # страховка: находка не должна исчезать молча
             raise AnnotationError(
@@ -450,27 +456,38 @@ class DocxWriter:
 
     # -------------------------------------------------------------- нарушения
 
-    def _resolve_violations(
+    def _resolve_inputs(
         self,
         source: Path,
         parsed: Any,
         violations: Optional[Iterable[Any]],
-    ) -> List[Any]:
-        """Достаёт список нарушений из аргументов или считает его сам."""
+    ) -> Tuple[List[Any], List[Any]]:
+        """Достаёт нарушения и оценки правил: аргументы, отчёт или свой прогон.
+
+        Оценки (``assessments``) нужны для списка непроверенного; если
+        нарушения передали явно, оценок нет — придумывать непроверенное для
+        чужого списка нельзя.
+        """
         if violations is not None:
-            return list(violations)
+            return list(violations), _assessments_of(parsed)
         if self._violations is not None:
-            return list(self._violations)
+            return list(self._violations), []
         if parsed is not None:
             found = getattr(parsed, "violations", None)
             if found is not None:
-                return list(found)
+                return list(found), _assessments_of(parsed)
             if isinstance(parsed, (list, tuple)):
-                return list(parsed)
+                return list(parsed), []
             document = getattr(parsed, "document", parsed)
             if getattr(document, "blocks", None) is not None:
-                return _check_parsed(document)
-        return _check_source(source)
+                report = _check_parsed(document)
+                return list(getattr(report, "violations", None) or []), list(
+                    getattr(report, "assessments", None) or []
+                )
+        report = _check_source(source)
+        return list(getattr(report, "violations", None) or []), list(
+            getattr(report, "assessments", None) or []
+        )
 
     # ----------------------------------------------------------------- сводка
 
@@ -481,16 +498,24 @@ class DocxWriter:
         findings_total: int,
         options: AnnotationOptions,
         used: Set[int],
+        unchecked: Sequence[UncheckedRule] = (),
     ) -> Tuple[int, Optional[str]]:
-        """Размещает сводку непоместившихся находок; возвращает (комментариев, предупреждение).
+        """Размещает сводку; возвращает (комментариев, предупреждение).
 
-        Сводка нужна, только если есть что терять: она не создаётся при пустом
-        списке и не дублирует комментарий группы — у сводки свой якорь.
-        ``used`` — абзацы, занятые комментариями групп: сводка встаёт на
+        Сводка состоит из двух блоков: находки без точного места и правила,
+        которые не проверены в этом режиме разбора. Она не создаётся, если
+        обоих блоков нет, и не дублирует комментарий группы — у сводки свой
+        якорь. ``used`` — абзацы, занятые комментариями групп: сводка встаёт на
         свободный, чтобы её диапазон не перекрещивался с чужим.
         """
-        payload = build_unplaced_summary(unplaced, findings_total, options)
-        if not payload.has_unplaced:
+        payload = build_unplaced_summary(
+            unplaced,
+            findings_total,
+            options,
+            unchecked=unchecked,
+            parse_mode="docx_only",
+        )
+        if not payload.has_content:
             return 0, None
         if options.summary_mode == SummaryMode.INSERT_BLOCK:
             return self._place_summary_block(locator, payload, options)
@@ -564,9 +589,13 @@ class DocxWriter:
                 "абзац-сводка вставлен, но комментарий к нему не создан: "
                 "в абзаце нет ранов"
             )
+        if payload.has_unplaced:
+            note = f"{payload.heading}. Полный список — в тексте абзаца."
+        else:
+            note = f"{payload.heading}. Список правил — в тексте абзаца."
         document.add_comment(
             runs,
-            text=f"{payload.heading}. Полный список — в тексте абзаца.",
+            text=note,
             author=options.author,
             initials=options.initials,
         )
@@ -715,24 +744,31 @@ def _summary_run(text: str, *, line_break: bool = False) -> Any:
     return run
 
 
-def _check_source(path: Path) -> List[Any]:
+def _check_source(path: Path) -> Any:
     """Разбирает файл и гоняет набор правил по умолчанию (фолбэк без ``parsed``)."""
     from rule_engine import RuleEngine
     from rule_engine.rules import DEFAULT_RULESET_PATH, load_ruleset
     from services.document_parsing import parse_document
 
     document = parse_document(str(path), mode="docx_only")
-    report = RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
-    return list(report.violations)
+    return RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
 
 
-def _check_parsed(document: Any) -> List[Any]:
+def _check_parsed(document: Any) -> Any:
     """Проверяет уже разобранный документ набором правил по умолчанию."""
     from rule_engine import RuleEngine
     from rule_engine.rules import DEFAULT_RULESET_PATH, load_ruleset
 
-    report = RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
-    return list(report.violations)
+    return RuleEngine(load_ruleset(DEFAULT_RULESET_PATH)).check(document)
+
+
+def _assessments_of(parsed: Any) -> List[Any]:
+    """Оценки правил из отчёта/разбора; у простого списка нарушений их нет."""
+    if parsed is None or isinstance(parsed, (list, tuple)):
+        return []
+    if getattr(parsed, "violations", None) is not None:
+        return list(getattr(parsed, "assessments", None) or [])
+    return []
 
 
 def _copy_without_changes(source: Path, target: Path) -> None:

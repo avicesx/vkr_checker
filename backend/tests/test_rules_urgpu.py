@@ -267,9 +267,11 @@ def _doc(
     mentions: Sequence[TextCrossReferenceMention] = (),
     visuals: Sequence[VisualObject] = (),
     capabilities: Optional[DocumentCapabilities] = None,
+    parse_mode: str = "docx_only",
 ) -> ParsedDocxDocument:
     """Собирает минимальный документ с нужными для проверки данными."""
     return ParsedDocxDocument(
+        parse_mode=parse_mode,
         meta=DocumentMeta(filename="vkr.docx", file_sha256="0" * 64),
         settings=GlobalSettings(),
         theme=ThemeData(),
@@ -505,11 +507,12 @@ def test_table_layout_passes_with_borders_and_width() -> None:
     assert engine.check(document).passed is True
 
 
-def test_table_layout_pdf_borders_go_to_not_assessed() -> None:
-    """В PDF границы таблицы не измерены: рамки не оцениваются, а не «нарушены»."""
+def test_table_layout_pdf_unmeasured_borders_pass_with_note() -> None:
+    """В PDF рамки не измерены, но ширина проверяется: правило measured, не not_assessed."""
     document = _doc(
         blocks=[_table("tbl1", border_style="none")],
         capabilities=DocumentCapabilities(styles_parsed=False),
+        parse_mode="pdf_only",
     )
     engine = _engine(
         _rule(
@@ -523,8 +526,13 @@ def test_table_layout_pdf_borders_go_to_not_assessed() -> None:
 
     assert report.violations == []
     assessment = _assessment(report, "layout")
-    assert assessment.status == "not_assessed"
+    assert assessment.status == "pass"
+    assert assessment.evidence == "measured"
+    assert assessment.confidence == "medium"
+    assert assessment.details["borders_measured"] is False
     assert assessment.details["borders_not_measured"] == 1
+    assert assessment.note is not None
+    assert "рамки" in assessment.note.lower()
 
 
 def test_table_layout_pdf_measured_borders_are_checked() -> None:

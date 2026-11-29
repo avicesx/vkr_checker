@@ -43,13 +43,15 @@ from .grouping import table_key_for
 
 __all__ = [
     "ELLIPSIS",
-    "SEVERITY_LABELS",
+    "KIND_LABELS",
     "cell_coordinates",
+    "count_kinds",
+    "finding_kind",
     "format_finding_block",
     "format_group_comment",
     "format_location",
+    "kind_label",
     "rule_name",
-    "severity_label",
     "table_number",
     "truncate_comment",
 ]
@@ -58,12 +60,12 @@ __all__ = [
 #: как опечатка в узких комментариях к ячейкам.
 ELLIPSIS = "…"
 
-#: Подписи строгости в шапке комментария. Движок отдаёт ``error``/``warning``/
-#: ``info``; неизвестное значение не выдумываем, а показываем как «Замечание».
-SEVERITY_LABELS: Dict[str, str] = {
+#: Подписи типа находки в шапке комментария: «Ошибка», «Предупреждение»,
+#: «Совет». Неизвестный тип не выдумываем, а показываем как предупреждение.
+KIND_LABELS: Dict[str, str] = {
     "error": "Ошибка",
-    "warning": "Замечание",
-    "info": "Информация",
+    "warning": "Предупреждение",
+    "advice": "Совет",
 }
 
 #: Координаты ячейки в адресе: DOCX ``_r0_c1`` и PDF ``_r0c1``.
@@ -107,10 +109,43 @@ def _rule_names() -> Dict[str, str]:
     return _RULE_NAMES
 
 
-def severity_label(severity: Any) -> str:
-    """Подпись строгости для шапки комментария."""
-    key = text_value(severity).strip().lower()
-    return SEVERITY_LABELS.get(key, "Замечание")
+def finding_kind(violation: Any) -> str:
+    """Тип находки: ``error``/``warning``/``advice``.
+
+    Сначала читается готовое свойство ``Violation.kind`` (движок вычислил его
+    из строгости и достоверности). Для объектов без ``kind`` (сериализованные
+    копии, синтетика в тестах) тип восстанавливается: ``measured`` — это
+    предупреждение, ``none`` — непроверенное, иначе тип следует строгости.
+    """
+    kind = text_value(getattr(violation, "kind", "")).strip().lower()
+    if kind in KIND_LABELS:
+        return kind
+    severity = text_value(getattr(violation, "severity", "")).strip().lower()
+    evidence = text_value(getattr(violation, "evidence", "exact")).strip().lower() or "exact"
+    try:
+        from rule_engine.verification import kind_for
+
+        return kind_for(severity, evidence)  # type: ignore[arg-type]
+    except Exception:  # pragma: no cover - лёгкое окружение без движка
+        if severity == "error":
+            return "error"
+        if severity == "info":
+            return "advice"
+        return "warning"
+
+
+def kind_label(kind: Any) -> str:
+    """Подпись типа находки для шапки комментария."""
+    return KIND_LABELS.get(text_value(kind).strip().lower(), KIND_LABELS["warning"])
+
+
+def count_kinds(findings: Any) -> Dict[str, int]:
+    """Счётчики находок по типу: ``{"error": N, "warning": M, "advice": K}``."""
+    counts: Dict[str, int] = {kind: 0 for kind in KIND_LABELS}
+    for finding in findings:
+        kind = finding_kind(finding)
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
 
 
 def table_number(table_id: Optional[str]) -> str:
@@ -184,8 +219,8 @@ def truncate_comment(text: str, limit: int) -> str:
 
 
 def _header(violation: Any, rule_names: Optional[Mapping[str, str]]) -> str:
-    """Шапка «Строгость. Название проверки»."""
-    return f"{severity_label(getattr(violation, 'severity', None))}. {rule_name(code_of(violation), rule_names)}"
+    """Шапка «Тип находки. Название проверки»."""
+    return f"{kind_label(finding_kind(violation))}. {rule_name(code_of(violation), rule_names)}"
 
 
 def _expected_found(violation: Any) -> str:
