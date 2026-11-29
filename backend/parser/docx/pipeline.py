@@ -39,9 +39,10 @@ from pathlib import Path
 from typing import Dict, List, Literal, Optional, Tuple
 from lxml import etree
 
+from .anchor import iter_body_nodes
 from .metadata_anomalies_parser import MetaAndAnomaliesParser
 from parser.core.mode import ParseMode, detect_mode
-from .paragraph_parser import NS_EXT, NumberingStateTracker, ParagraphParser
+from .paragraph_parser import NumberingStateTracker, ParagraphParser
 from .pdf_page_aligner import PdfPageAligner
 from parser.core.schema import (
     BlockUnion,
@@ -220,7 +221,6 @@ class DocxParserPipeline:
             # ---------------------------------------------------------
             # Фаза 3: потоковый разбор блоков w:body по разделам
             # ---------------------------------------------------------
-            body_children = list(body_elem)
             blocks: List[BlockUnion] = []
             xml_para_to_block_map: Dict[etree._Element, ParagraphBlock] = {}
 
@@ -234,8 +234,11 @@ class DocxParserPipeline:
                 visual_math_parser.active_text_area_width_mm = sec_props.text_area_width_mm
                 pending_page_break = False
 
-                slice_nodes = body_children[bound.start_body_child_idx : bound.end_body_child_idx + 1]
-                for node in self._iter_unwrapped_body_nodes(slice_nodes):
+                for node in iter_body_nodes(
+                    body_elem,
+                    bound.start_body_child_idx,
+                    bound.end_body_child_idx + 1,
+                ):
                     local_name = etree.QName(node).localname
 
                     if local_name == "p":
@@ -474,26 +477,6 @@ class DocxParserPipeline:
             if r_id and target:
                 rels[r_id] = target
         return rels
-
-    @classmethod
-    def _iter_unwrapped_body_nodes(cls, nodes: List[etree._Element]):
-        """Прозрачно раскрывает контейнеры <w:sdt>/<w:sdtContent> (например, вокруг автооглавления) в w:body."""
-        for node in nodes:
-            if not isinstance(node.tag, str):
-                continue
-            local = etree.QName(node).localname
-            if local in ("p", "tbl"):
-                yield node
-            elif local == "sdt":
-                sdt_content = node.find("w:sdtContent", namespaces=NS)
-                if sdt_content is not None:
-                    yield from cls._iter_unwrapped_body_nodes(list(sdt_content))
-            elif local == "AlternateContent":
-                choice = node.find("mc:Choice", namespaces=NS_EXT)
-                branch = choice if choice is not None else node.find("mc:Fallback", namespaces=NS_EXT)
-                if branch is not None:
-                    yield from cls._iter_unwrapped_body_nodes(list(branch))
-
 
 def _max_page_of_sections(sections: List[SectionProperties]) -> int:
     """Максимальная page_end_est по секциям (0, если секций нет)."""
