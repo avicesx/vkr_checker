@@ -39,3 +39,4 @@ backend/data/
 backend/out/
 # Рабочие документы команды не версионируются — читаются локально
 /docs/
+.methodic_cache/
