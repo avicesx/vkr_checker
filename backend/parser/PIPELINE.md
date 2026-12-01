@@ -1039,6 +1039,12 @@ docker run --rm docx-lo:1.0.0 soffice --version
 осознанно и фиксировать новый тег. Версия пишется в `/etc/docx-lo-version` и в
 label `lo.version`.
 
+Этот образ нужен только для локальной разработки и тестов на машине без
+LibreOffice: тогда конвертация идёт через Docker (`DOCX_CONVERT_BACKEND=auto`
+или `docker`). Серверный образ `backend/Dockerfile` содержит LibreOffice
+внутри и работает с `DOCX_CONVERT_BACKEND=local`, поэтому `docker/libreoffice`
+при развёртывании не нужен.
+
 ---
 
 ## 11. Правила и ограничения

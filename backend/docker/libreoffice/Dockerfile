@@ -1,4 +1,6 @@
 # Минимальный образ LibreOffice Writer для конвертации .doc/.rtf/.odt в .docx.
+# Нужен только для локальной разработки на машине без LibreOffice; серверный
+# образ backend/Dockerfile содержит LibreOffice и работает с local-backend.
 # Версию LO полезно фиксировать в метке:
 #   docker build --build-arg LO_VERSION="$(docker run --rm docx-lo:1.0.0 soffice --version)" \
 #       -t docx-lo:1.0.0 backend/docker/libreoffice
