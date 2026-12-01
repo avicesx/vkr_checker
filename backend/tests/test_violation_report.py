@@ -1063,11 +1063,17 @@ def test_header_totals_reconcile_engine_and_parser_findings() -> None:
 
 
 def test_coverage_keeps_legacy_fields_and_schema_version() -> None:
-    """схема 2.0 сохраняет старые поля покрытия для обратной совместимости"""
+    """схема 2.2 сохраняет старые поля покрытия для обратной совместимости"""
     report = _tiered_report()
     payload = report.model_dump(mode="json")
 
-    assert payload["schema_version"] == "2.0"
+    assert payload["schema_version"] == "2.2"
+    assert payload["coverage"]["pagination_source"] in {
+        "pdf_exact",
+        "docx_native_breaks",
+        "geometric_fallback",
+        "unknown",
+    }
     legacy = payload["coverage"]
     for field in ("failed", "not_assessed", "not_assessed_rules"):
         assert field in legacy
@@ -1085,6 +1091,99 @@ def test_coverage_keeps_legacy_fields_and_schema_version() -> None:
         "widow_control_body",
         "table_layout_borders",
     }
+
+
+def test_report_keeps_pagination_source_from_document() -> None:
+    """источник пагинации попадает в покрытие: от него зависит точность страниц"""
+    for expected in ("pdf_exact", "docx_native_breaks", "geometric_fallback"):
+        document = _sample_parser_result()
+        document.meta.pagination_source = expected
+        report = build_violation_report(
+            document,
+            _rule_report([], []),
+            generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+        )
+
+        assert report.coverage.pagination_source == expected
+
+
+def test_paragraph_page_break_recommendation_is_opposite_to_section() -> None:
+    """у кода heading_page_break два обратных правила: рекомендация зависит от правила"""
+    document = _sample_parser_result()
+    document.anomalies = DocumentAnomalies()
+    section = _rule_violation(
+        "heading_page_break",
+        "heading_page_break",
+        address="p-12",
+        block_id="p-12",
+        message="Раздел должен начинаться с новой страницы",
+        expected_text="раздел должен начинаться с новой страницы",
+        found_text="раздел начинается на текущей странице",
+    )
+    paragraph = _rule_violation(
+        "heading_page_break_subsection",
+        "heading_page_break",
+        address="p-12",
+        block_id="p-12",
+        message="Параграф начинается с новой страницы, хотя не должен",
+        expected_text="параграф не должен начинаться с новой страницы",
+        found_text="параграф начинается на странице 19",
+    )
+    report = build_violation_report(
+        document,
+        _rule_report(
+            [section, paragraph],
+            [
+                _assessment("heading_page_break", "heading_page_break", "fail"),
+                _assessment(
+                    "heading_page_break_subsection", "heading_page_break", "fail"
+                ),
+            ],
+        ),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+    violations = _violations_by_id(report)
+
+    assert (
+        violations["heading_page_break:p-12"].recommendation
+        == "Начинайте структурный раздел с новой страницы."
+    )
+    assert (
+        violations["heading_page_break_subsection:p-12"].recommendation
+        == "Не начинайте параграф с новой страницы."
+    )
+
+
+def test_rule_violation_carries_requirement_text_and_parse_mode() -> None:
+    """отчёт переносит текст требования и режим разбора в модель"""
+    document = _sample_parser_result()
+    document.anomalies = DocumentAnomalies()
+    rule_violation = _rule_violation(
+        "font_body_text",
+        "font",
+        address="p-12",
+        block_id="p-12",
+        expected_text="шрифт 14 pt",
+        found_text="шрифт 12 pt",
+    )
+    rule_violation.quote = "Основной текст — Times New Roman, 14 pt"
+    report = build_violation_report(
+        document,
+        _rule_report(
+            [rule_violation],
+            [_assessment("font_body_text", "font", "fail")],
+        ),
+        generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+    )
+    violation = _violations_by_id(report)["font_body_text:p-12"]
+
+    assert violation.code == "font"
+    assert violation.expected_text == "шрифт 14 pt"
+    assert violation.found_text == "шрифт 12 pt"
+    assert violation.quote == "Основной текст — Times New Roman, 14 pt"
+    assert report.parse_mode == "docx_only"
+    assert report.coverage.parse_mode == "docx_only"
+    assert report.model_dump(mode="json")["parse_mode"] == "docx_only"
 
 
 def test_groups_are_split_by_kind() -> None:

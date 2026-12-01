@@ -6,11 +6,12 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.database import create_database_engine, create_session_factory
@@ -37,6 +38,19 @@ def _media_type_for(path: Path) -> str:
     if suffix == ".docx":
         return DOCX_MEDIA_TYPE
     return "application/octet-stream"
+
+
+def _attachment_header(filename: str) -> str:
+    """Строит Content-Disposition: ASCII — как есть, иначе RFC 5987 (UTF-8).
+
+    Кириллические имена передаются в ``filename*``: браузер декодирует их, а
+    ASCII-имя в ``filename`` не подставляется, чтобы заголовок оставался
+    корректным для любых клиентов.
+    """
+    encoded = quote(filename)
+    if encoded != filename:
+        return f"attachment; filename*=utf-8''{encoded}"
+    return f'attachment; filename="{filename}"'
 
 
 def _validate_docx(filename: str | None, content: bytes, field: str) -> str:
@@ -360,6 +374,61 @@ def create_app(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Результат проверки ещё не готов",
             ) from exc
+
+    @application.get(
+        "/api/v1/checks/{check_id}/report.md",
+        response_class=Response,
+        response_model=None,
+        tags=["Проверки"],
+        summary="Скачать пользовательский Markdown-отчёт",
+        responses={
+            200: {
+                "description": "Markdown-отчёт для пользователя с примерами и советами",
+                "content": {
+                    "text/markdown": {
+                        "schema": {"type": "string"},
+                    }
+                },
+            },
+            404: {"model": ErrorResponse, "description": "Проверка не найдена"},
+            409: {"model": ErrorResponse, "description": "Результат проверки ещё не готов"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
+        },
+    )
+    async def download_report_markdown(check_id: UUID) -> Response:
+        """отдаёт пользовательский отчёт <stem>_report.md без технических id"""
+        if store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        try:
+            content = await run_in_threadpool(
+                store.read_report_markdown, str(check_id)
+            )
+            if content is None:
+                raise CheckNotReadyError("Пользовательский отчёт недоступен")
+            filename = await run_in_threadpool(
+                store.report_markdown_download_name, str(check_id)
+            )
+        except CheckNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Проверка не найдена",
+            ) from exc
+        except CheckNotReadyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Результат проверки ещё не готов",
+            ) from exc
+        return Response(
+            content=content,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": _attachment_header(filename),
+                "Cache-Control": "no-store",
+            },
+        )
 
     @application.get(
         "/api/v1/checks/{check_id}/annotated",

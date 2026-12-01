@@ -14,6 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
+from app.artifact_names import document_stem, user_report_filename
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
 from app.rule_types import seed_rule_types
@@ -162,6 +163,29 @@ class CheckStore:
             raise CheckNotReadyError("Размеченный документ недоступен")
         return annotated_path, self._download_filename(check.thesis_filename, annotated_path)
 
+    def read_report_markdown(self, check_id: str) -> bytes | None:
+        """Возвращает пользовательский Markdown-отчёт готовой проверки.
+
+        ``None`` означает, что файл не сформирован или исчез: вызывающий код
+        отличает это от неизвестной проверки (``CheckNotFoundError``) и от
+        незавершённой (``CheckNotReadyError``). Читается только файл внутри
+        каталога результатов — путь вычисляется, но всё равно проходит через
+        ``_resolve_stored_file``.
+        """
+        check = self._require_completed_check(check_id)
+        report_path = self._resolve_stored_file(self._report_markdown_path(check))
+        if report_path is None:
+            return None
+        try:
+            return report_path.read_bytes()
+        except OSError:
+            return None
+
+    def report_markdown_download_name(self, check_id: str) -> str:
+        """Возвращает имя ``<stem>_report.md`` для заголовка Content-Disposition."""
+        check = self._require_completed_check(check_id)
+        return user_report_filename(check.thesis_filename)
+
     def _require_completed_check(self, check_id: str) -> UploadedCheck:
         with self.session_factory() as session:
             check = session.scalar(
@@ -200,6 +224,11 @@ class CheckStore:
             started_at=check.started_at,
             finished_at=check.finished_at,
         )
+
+    def _report_markdown_path(self, check: UploadedCheck) -> str:
+        """Относительный путь пользовательского отчёта в каталоге результатов."""
+        filename = user_report_filename(check.thesis_filename)
+        return (PurePosixPath("results") / check.id / filename).as_posix()
 
     def _resolve_stored_file(self, stored_path: str | None) -> Path | None:
         """Проверяет, что путь из БД существует и не выходит за каталог хранилища."""
@@ -248,12 +277,4 @@ class CheckStore:
     @staticmethod
     def _download_filename(thesis_filename: str | None, annotated_path: Path) -> str:
         """Строит безопасное имя вида <stem>_annotated.<ext> для Content-Disposition."""
-        raw_name = PurePosixPath((thesis_filename or "").replace("\\", "/")).name
-        stem = Path(raw_name).stem
-        forbidden = set('/\\:*?"<>|')
-        safe_stem = "".join(
-            character
-            for character in stem
-            if character.isprintable() and character not in forbidden
-        ).strip(" .")
-        return f"{safe_stem or 'document'}_annotated{annotated_path.suffix.lower()}"
+        return f"{document_stem(thesis_filename)}_annotated{annotated_path.suffix.lower()}"
