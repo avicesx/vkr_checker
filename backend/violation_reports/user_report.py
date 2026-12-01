@@ -15,6 +15,7 @@ from typing import Optional, Sequence
 
 from .report import (
     ReportCategory,
+    ReportCoverage,
     Violation,
     ViolationLocation,
     ViolationReport,
@@ -82,7 +83,7 @@ def render_user_markdown(report: ViolationReport) -> str:
     lines: list[str] = [
         f"# Проверка документа «{_document_label(report.document_name)}»",
         "",
-        _intro_line(items),
+        _intro_line(items, report.coverage),
         "",
     ]
     document_items = [item for item in items if item.is_document_level]
@@ -186,14 +187,34 @@ def _title_detail(item: _Item) -> str:
     return ""
 
 
-def _intro_line(items: Sequence[_Item]) -> str:
-    """Вводная строка с числом замечаний и разбивкой по типам."""
-    total = sum(item.count for item in items)
+def _intro_line(items: Sequence[_Item], coverage: ReportCoverage) -> str:
+    """Вводная строка: сколько замечаний движка и сколько нашёл парсер.
+
+    Число в заголовке совпадает со счётчиком проверки в интерфейсе, потому что
+    берётся из ``coverage`` (только вердикт нормоконтроля). Аномалии парсера
+    перечисляются отдельной фразой: они не входят в типы замечаний движка.
+    """
+    total = coverage.rule_findings
+    parser_findings = sum(
+        item.count for item in items if item.violations[0].source != "rule_engine"
+    )
+    tail = ""
+    if parser_findings:
+        tail = (
+            " Отдельно — "
+            f"{parser_findings} "
+            f"{_plural(parser_findings, 'замечание', 'замечания', 'замечаний')} "
+            "парсера к документу."
+        )
     if total == 0:
-        return "Замечаний не найдено."
+        head = "Замечаний не найдено."
+        return head + tail
     parts: list[str] = []
-    for index, kind in enumerate(("error", "warning", "advice")):
-        number = sum(item.count for item in items if item.kind == kind)
+    for kind, number in (
+        ("error", coverage.errors),
+        ("warning", coverage.warnings),
+        ("advice", coverage.advice),
+    ):
         if not number:
             continue
         label = _KIND_LABELS[kind]
@@ -204,9 +225,9 @@ def _intro_line(items: Sequence[_Item]) -> str:
         f"Найдено {total} "
         f"{_plural(total, 'замечание', 'замечания', 'замечаний')}"
     )
-    if not parts:
-        return f"{head}."
-    return f"{head}. {', '.join(parts)}."
+    if parts:
+        head = f"{head}. {', '.join(parts)}"
+    return f"{head}.{tail}"
 
 
 def _start_section(items: Sequence[_Item]) -> list[str]:

@@ -146,8 +146,20 @@ def _report(
     source = pagination_source or (
         "pdf_exact" if parse_mode in ("pdf_only", "docx_pdf") else "geometric_fallback"
     )
+    rule_kinds = {"error": 0, "warning": 0, "advice": 0}
+    parser_findings = 0
+    for violation in violations:
+        if violation.source == "rule_engine":
+            rule_kinds[violation.kind] += violation.count
+        else:
+            parser_findings += violation.count
     coverage = ReportCoverage(
         pagination_source=source,
+        errors=rule_kinds["error"],
+        warnings=rule_kinds["warning"],
+        advice=rule_kinds["advice"],
+        rule_findings=sum(rule_kinds.values()),
+        parser_findings=parser_findings,
         rules_assessed=len(unchecked_rules) + len(not_assessed_rules),
         not_assessed=len(not_assessed_rules),
         not_assessed_rules=not_assessed_rules,
@@ -413,6 +425,34 @@ def test_unknown_rule_falls_back_to_requirement_text() -> None:
 
     assert "### Абзац оформлен по образцу методички, без отступа" in markdown
     assert "custom_layout_rule" not in markdown
+
+
+def test_intro_breakdown_matches_total_with_parser_findings() -> None:
+    """сумма частей вводной строки равна общему числу замечаний"""
+    markdown = _render(
+        [
+            _violation(count=3, pages=(4, 5, 6)),
+            _violation(
+                rule_id="font_table", code="font", kind="warning", pages=(7,)
+            ),
+            _violation(
+                rule_id=None,  # type: ignore[arg-type]
+                code=None,
+                identifier="hidden-text:" + _BLOCK_ID,
+                source="parser",
+                severity=ReportSeverity.MEDIUM,
+                kind="warning",
+                description="Обнаружен скрытый текст.",
+                recommendation="Удалите скрытый текст.",
+            ),
+        ]
+    )
+    intro = markdown.splitlines()[2]
+
+    assert "Найдено 4 замечания" in intro
+    assert "Ошибок — 3" in intro
+    assert "предупреждений — 1" in intro
+    assert "Отдельно — 1 замечание парсера к документу." in intro
 
 
 def test_single_finding_reads_as_one() -> None:
