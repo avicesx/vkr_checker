@@ -7,6 +7,7 @@ from .report import (
     ViolationReport,
     build_violation_report,
 )
+from .user_report import render_user_markdown
 
 __all__ = [
     "ReportCategory",
@@ -16,4 +17,5 @@ __all__ = [
     "ViolationLocation",
     "ViolationReport",
     "build_violation_report",
+    "render_user_markdown",
 ]

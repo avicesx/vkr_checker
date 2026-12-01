@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Iterable, Optional
+from typing import Iterable, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +34,10 @@ from rule_engine.verification import (
     unchecked_label,
     unchecked_reason,
 )
+
+
+ParseMode = Literal["docx_only", "pdf_only", "docx_pdf"]
+"""режим разбора, от которого зависит точность номеров страниц в отчёте"""
 
 
 class ReportCategory(str, Enum):
@@ -81,6 +85,10 @@ class Violation(BaseModel):
 
     id: str
     rule_id: Optional[str] = None
+    code: Optional[str] = Field(
+        default=None,
+        description="Код требования из контракта, по нему выбирается название",
+    )
     count: int = Field(default=1, ge=1)
     occurrences: int = Field(
         default=1,
@@ -105,6 +113,20 @@ class Violation(BaseModel):
     visual_id: Optional[str] = Field(
         default=None,
         description="Идентификатор визуального объекта для технической строки",
+    )
+    quote: Optional[str] = Field(
+        default=None,
+        description=(
+            "Дословная цитата требования из методички для нарушения движка правил"
+        ),
+    )
+    expected_text: Optional[str] = Field(
+        default=None,
+        description="Что требуется по правилу, словами правила",
+    )
+    found_text: Optional[str] = Field(
+        default=None,
+        description="Что обнаружено в документе, словами правила",
     )
 
 
@@ -185,18 +207,25 @@ class ReportCoverage(BaseModel):
         ge=0,
         description="Аномалии парсера, которые не входят в типы замечаний",
     )
-    parse_mode: str = "docx_only"
+    parse_mode: ParseMode = Field(
+        default="docx_only",
+        description="Режим разбора: от него зависит точность номеров страниц",
+    )
 
 
 class ViolationReport(BaseModel):
     """отчёт для страницы результата или скачивания в Markdown"""
 
-    schema_version: str = "2.0"
+    schema_version: str = "2.1"
     document_name: str
     generated_at: datetime
     summary: ViolationSummary
     coverage: ReportCoverage = Field(default_factory=ReportCoverage)
     groups: list[ViolationGroup] = Field(default_factory=list)
+    parse_mode: ParseMode = Field(
+        default="docx_only",
+        description="Режим разбора документа, из которого построен отчёт",
+    )
 
     def to_markdown(self) -> str:
         """формирует отчёт в Markdown для скачивания"""
@@ -712,7 +741,7 @@ def build_violation_report(
             f"empty-paragraphs:{cluster.start_block_id}:{cluster.end_block_id}",
             ReportCategory.FORMATTING,
             ReportSeverity.LOW,
-            f"Обнаружена серия из {cluster.count} пустых абзацев.",
+            _empty_paragraphs_description(cluster.count),
             "Удалите пустые абзацы и задайте интервалы средствами форматирования.",
             block_id=cluster.start_block_id,
             page=cluster.page_est,
@@ -873,6 +902,7 @@ def _build_rule_violation(
     category, severity, recommendation = _code_details(
         rule_violation.code, rule_violation.rule_id
     )
+    recommendation = _rule_recommendation(rule_violation, recommendation)
     found = {}
     if rule_violation.code == "microtypography":
         found = {
@@ -883,6 +913,7 @@ def _build_rule_violation(
     return Violation(
         id=rule_violation.violation_id,
         rule_id=rule_violation.rule_id,
+        code=rule_violation.code,
         occurrences=rule_violation.occurrences,
         found=found,
         category=category,
@@ -892,7 +923,42 @@ def _build_rule_violation(
         description=_engine_description(rule_violation),
         recommendation=recommendation,
         source="rule_engine",
+        quote=_optional_text(rule_violation.quote),
+        expected_text=_optional_text(rule_violation.expected_text),
+        found_text=_optional_text(rule_violation.found_text),
     )
+
+
+def _rule_recommendation(rule_violation: RuleViolation, default: str) -> str:
+    """подбирает рекомендацию по правилу, а не только по коду требования.
+
+    У кода ``heading_page_break`` два обратных правила: раздел должен начинаться
+    с новой страницы, а параграф — нет. Код у них общий, поэтому рекомендация
+    уточняется по ожидаемому тексту правила.
+    """
+    if _forbids_page_break(rule_violation):
+        return "Не начинайте параграф с новой страницы."
+    return default
+
+
+def _forbids_page_break(rule_violation: RuleViolation) -> bool:
+    """параграф не должен начинать новую страницу: правило обратно правилу раздела"""
+    text = " ".join(
+        value
+        for value in (rule_violation.expected_text, rule_violation.message)
+        if value
+    ).lower()
+    if "параграф" not in text:
+        return False
+    return "не долж" in text and "новой стран" in text
+
+
+def _optional_text(value: Optional[str]) -> Optional[str]:
+    """нормализует необязательный текст правила: пустая строка становится None"""
+    if value is None:
+        return None
+    text = " ".join(value.split())
+    return text or None
 
 
 def _group_rule_violations(violations: list[Violation]) -> list[Violation]:
@@ -1417,6 +1483,7 @@ def _create_report(
         ),
         coverage=coverage,
         groups=groups,
+        parse_mode=coverage.parse_mode,
     )
 
 
@@ -1491,6 +1558,14 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
     if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
         return few
     return many
+
+
+def _empty_paragraphs_description(count: int) -> str:
+    """описывает серию пустых абзацев с согласованием числа"""
+    if count == 1:
+        return "Обнаружен пустой абзац."
+    word = _plural(count, "пустой абзац", "пустых абзаца", "пустых абзацев")
+    return f"Обнаружено {count} {word} подряд."
 
 
 def _format_unchecked_section(coverage: ReportCoverage) -> list[str]:
