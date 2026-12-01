@@ -67,6 +67,8 @@ class CheckStore:
         thesis_content: bytes,
         guidelines_filename: str,
         guidelines_content: bytes,
+        thesis_pdf_filename: str | None = None,
+        thesis_pdf_content: bytes | None = None,
     ) -> CheckResponse:
         check_id = str(uuid4())
         created_at = datetime.now(timezone.utc)
@@ -77,6 +79,7 @@ class CheckStore:
         thesis_path = final_dir / f"thesis{thesis_extension}"
         guidelines_extension = Path(guidelines_filename).suffix.lower()
         guidelines_path = final_dir / f"guidelines{guidelines_extension}"
+        thesis_pdf_path = final_dir / "thesis.pdf"
 
         try:
             staged_thesis = temporary_dir / thesis_path.name
@@ -85,6 +88,10 @@ class CheckStore:
             staged_guidelines.write_bytes(guidelines_content)
             os.chmod(staged_thesis, 0o600)
             os.chmod(staged_guidelines, 0o600)
+            if thesis_pdf_content is not None:
+                staged_thesis_pdf = temporary_dir / thesis_pdf_path.name
+                staged_thesis_pdf.write_bytes(thesis_pdf_content)
+                os.chmod(staged_thesis_pdf, 0o600)
             os.replace(temporary_dir, final_dir)
 
             with self.session_factory.begin() as session:
@@ -96,6 +103,11 @@ class CheckStore:
                         queued_at=queued_at,
                         thesis_filename=thesis_filename,
                         thesis_path=str(final_dir / thesis_path.name),
+                        thesis_pdf_path=(
+                            str(final_dir / thesis_pdf_path.name)
+                            if thesis_pdf_content is not None
+                            else None
+                        ),
                         guidelines_filename=guidelines_filename,
                         guidelines_path=str(final_dir / guidelines_path.name),
                     )

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "API нормоконтроля ВКР",
-    "description": "Загрузка ВКР (DOCX или PDF) и методички для создания проверки. Записи хранятся в PostgreSQL, файлы — в подключённом каталоге.",
+    "description": "Загрузка ВКР (DOCX, DOC, ODT или PDF), её необязательной PDF-версии и методички для создания проверки. Записи хранятся в PostgreSQL, файлы — в подключённом каталоге.",
     "version": "1.0.0"
   },
   "paths": {
@@ -909,7 +909,7 @@
             }
           },
           "400": {
-            "description": "Пустой файл",
+            "description": "Пустой файл или несовместимый набор файлов",
             "content": {
               "application/json": {
                 "schema": {
@@ -1266,13 +1266,26 @@
             "type": "string",
             "contentMediaType": "application/octet-stream",
             "title": "Thesis",
-            "description": "ВКР в формате DOCX или PDF; не более 20 МиБ"
+            "description": "ВКР в формате DOCX, DOC, ODT или PDF; не более 20 МиБ"
           },
           "guidelines": {
             "type": "string",
             "contentMediaType": "application/octet-stream",
             "title": "Guidelines",
             "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
+          },
+          "thesis_pdf": {
+            "anyOf": [
+              {
+                "type": "string",
+                "contentMediaType": "application/octet-stream"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thesis Pdf",
+            "description": "PDF-версия ВКР для режима docx_pdf; необязательна и передаётся только вместе с DOCX, DOC или ODT"
           }
         },
         "type": "object",

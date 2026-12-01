@@ -25,6 +25,8 @@ DOCX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
 PDF_MEDIA_TYPE = "application/pdf"
+OLE_COMPOUND_FILE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+ODT_MEDIA_TYPE = "application/vnd.oasis.opendocument.text"
 
 
 def _media_type_for(path: Path) -> str:
@@ -56,6 +58,44 @@ def _validate_docx(filename: str | None, content: bytes, field: str) -> str:
     return filename
 
 
+def _validate_doc(filename: str | None, content: bytes, field: str) -> str:
+    """проверяет расширение DOC и OLE-сигнатуру составного файла"""
+    if not filename or Path(filename).suffix.lower() != ".doc":
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Поле {field} должно содержать файл .doc",
+        )
+    if not content.startswith(OLE_COMPOUND_FILE_SIGNATURE):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Поле {field} не является корректным документом DOC",
+        )
+    return filename
+
+
+def _validate_odt(filename: str | None, content: bytes, field: str) -> str:
+    """проверяет расширение ODT и mimetype внутри ODF-архива"""
+    if not filename or Path(filename).suffix.lower() != ".odt":
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Поле {field} должно содержать файл .odt",
+        )
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            mimetype = archive.read("mimetype")
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Поле {field} не является корректным документом ODT",
+        ) from exc
+    if mimetype.strip() != ODT_MEDIA_TYPE.encode("ascii"):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Поле {field} не является корректным документом ODT",
+        )
+    return filename
+
+
 def _validate_pdf(
     filename: str | None, content: bytes, field: str = "guidelines"
 ) -> str:
@@ -74,12 +114,21 @@ def _validate_pdf(
 
 
 def _validate_thesis(filename: str | None, content: bytes) -> str:
-    """выбирает проверку ВКР по расширению: DOCX или PDF"""
+    """выбирает проверку ВКР по расширению: DOCX, DOC, ODT или PDF"""
     suffix = Path(filename or "").suffix.lower()
     if suffix == ".docx":
         return _validate_docx(filename, content, "thesis")
+    if suffix == ".doc":
+        return _validate_doc(filename, content, "thesis")
+    if suffix == ".odt":
+        return _validate_odt(filename, content, "thesis")
     if suffix == ".pdf":
         return _validate_pdf(filename, content, "thesis")
+    if suffix == ".rtf":
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="формат .rtf не поддерживается, сохраните документ в .docx",
+        )
     raise HTTPException(
         status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
         detail="Поле thesis должно содержать файл .docx или .pdf",
@@ -148,7 +197,8 @@ def create_app(
     application = FastAPI(
         title="API нормоконтроля ВКР",
         description=(
-            "Загрузка ВКР (DOCX или PDF) и методички для создания проверки. "
+            "Загрузка ВКР (DOCX, DOC, ODT или PDF), её необязательной PDF-версии "
+            "и методички для создания проверки. "
             "Записи хранятся в PostgreSQL, файлы — в подключённом каталоге."
         ),
         version="1.0.0",
@@ -186,7 +236,7 @@ def create_app(
         tags=["Проверки"],
         summary="Загрузить ВКР и методичку и поставить проверку в очередь",
         responses={
-            400: {"model": ErrorResponse, "description": "Пустой файл"},
+            400: {"model": ErrorResponse, "description": "Пустой файл или несовместимый набор файлов"},
             413: {"model": ErrorResponse, "description": "Размер файла превышает 20 МиБ"},
             415: {"model": ErrorResponse, "description": "Неподдерживаемый или некорректный файл"},
             503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
@@ -195,16 +245,43 @@ def create_app(
     async def create_check(
         thesis: Annotated[
             UploadFile,
-            File(description="ВКР в формате DOCX или PDF; не более 20 МиБ"),
+            File(
+                description=(
+                    "ВКР в формате DOCX, DOC, ODT или PDF; не более 20 МиБ"
+                )
+            ),
         ],
         guidelines: Annotated[
             UploadFile,
             File(description="Методичка в формате DOCX или PDF; не более 20 МиБ"),
         ],
+        thesis_pdf: Annotated[
+            UploadFile | None,
+            File(
+                description=(
+                    "PDF-версия ВКР для режима docx_pdf; необязательна и "
+                    "передаётся только вместе с DOCX, DOC или ODT"
+                )
+            ),
+        ] = None,
     ) -> CheckResponse:
         """сохраняет файлы и ставит новую проверку в очередь со статусом queued"""
         thesis_content = await _read_limited(thesis, "thesis")
         thesis_filename = _validate_thesis(thesis.filename, thesis_content)
+        if Path(thesis_filename).suffix.lower() == ".pdf" and thesis_pdf is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Поле thesis_pdf нельзя передавать вместе с PDF-версией ВКР"
+                ),
+            )
+        thesis_pdf_content: bytes | None = None
+        thesis_pdf_filename: str | None = None
+        if thesis_pdf is not None:
+            thesis_pdf_content = await _read_limited(thesis_pdf, "thesis_pdf")
+            thesis_pdf_filename = _validate_pdf(
+                thesis_pdf.filename, thesis_pdf_content, "thesis_pdf"
+            )
         guidelines_content = await _read_limited(guidelines, "guidelines")
         if guidelines.filename and Path(guidelines.filename).suffix.lower() == ".pdf":
             guidelines_filename = _validate_pdf(guidelines.filename, guidelines_content)
@@ -224,6 +301,8 @@ def create_app(
             thesis_content,
             guidelines_filename,
             guidelines_content,
+            thesis_pdf_filename,
+            thesis_pdf_content,
         )
 
     @application.get(

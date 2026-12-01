@@ -2,7 +2,22 @@ FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UPLOAD_STORAGE_DIR=/app/data/uploads
+    UPLOAD_STORAGE_DIR=/app/data/uploads \
+    DOCX_CONVERT_BACKEND=local \
+    DOCX_CONVERT_TIMEOUT=120
+
+# LibreOffice Writer конвертирует legacy .doc/.odt в .docx прямо в образе:
+# воркеру не нужен docker.sock и отдельный контейнер. -nogui не тянет X11,
+# шрифты нужны, чтобы разметка и страницы совпадали с оригиналом. Проверка
+# soffice на этапе сборки не даёт получить рабочий API с неработающей
+# конвертацией.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libreoffice-writer-nogui \
+        fonts-dejavu-core \
+        fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/soffice
 
 WORKDIR /app
 

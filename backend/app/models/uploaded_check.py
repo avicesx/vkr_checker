@@ -18,6 +18,7 @@ class UploadedCheck(Base):
     )
     thesis_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     thesis_path: Mapped[str] = mapped_column(Text, nullable=False)
+    thesis_pdf_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     guidelines_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     guidelines_path: Mapped[str] = mapped_column(Text, nullable=False)
 

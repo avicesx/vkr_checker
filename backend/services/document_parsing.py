@@ -123,6 +123,18 @@ class DocumentParsingError(Exception):
     """
 
 
+class DocumentConversionError(DocumentParsingError):
+    """Legacy-документ (.doc/.odt/.rtf) не удалось конвертировать в .docx.
+
+    Наследуется от `DocumentParsingError`, поэтому код, которому не важен
+    конкретный сбой, продолжает обрабатывать его как ошибку разбора. Пайплайн
+    проверки по этому типу отличает сбой LibreOffice (`conversion_error`:
+    пользователю нужно пересохранить документ в `.docx`) от повреждённого DOCX
+    или PDF (`parse_error`). Исходная ошибка конвертера сохраняется в
+    `__cause__`.
+    """
+
+
 # =====================================================================
 # Разбор входного запроса
 # =====================================================================
@@ -215,12 +227,21 @@ def _parse_docx_modes(
     )
     from parser.docx.pipeline import DocxParserPipeline
 
-    conversion = convert_to_docx(
-        document_path,
-        outdir=outdir,
-        timeout=timeout if timeout is not None else CONVERT_TIMEOUT_SECONDS,
-        backend=backend or DEFAULT_BACKEND,  # type: ignore[arg-type]
-    )
+    try:
+        conversion = convert_to_docx(
+            document_path,
+            outdir=outdir,
+            timeout=timeout if timeout is not None else CONVERT_TIMEOUT_SECONDS,
+            backend=backend or DEFAULT_BACKEND,  # type: ignore[arg-type]
+        )
+    except RuntimeError as exc:
+        # Конвертер сообщает о недоступном backend, таймауте и пустом результате
+        # именно RuntimeError. Остальные ошибки (нет файла, неверный backend)
+        # остаются прежними: это не сбой конвертации документа.
+        raise DocumentConversionError(
+            f"Конвертация {document_path.suffix.lower() or 'документа'} в .docx "
+            f"не удалась: {exc}"
+        ) from exc
     pipeline = DocxParserPipeline(
         conversion.docx_path,
         # В docx_only PDF не читается даже при наличии файла.

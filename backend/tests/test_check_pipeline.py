@@ -37,6 +37,7 @@ from services.check_pipeline import (
     run_check,
     sanitize_error_message,
 )
+from services.document_parsing import DocumentConversionError, DocumentParsingError
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
@@ -146,7 +147,13 @@ def pipeline_db() -> tuple[Engine, object]:
         admin_engine.dispose()
 
 
-def _new_check(session_factory, storage_dir: Path, source: Path) -> str:
+def _new_check(
+    session_factory,
+    storage_dir: Path,
+    source: Path,
+    *,
+    thesis_pdf_path: Path | None = None,
+) -> str:
     """Ставит в очередь проверку с файлом ``source``; методичка не используется."""
     check_id = str(uuid4())
     now = datetime.now(timezone.utc)
@@ -159,6 +166,9 @@ def _new_check(session_factory, storage_dir: Path, source: Path) -> str:
                 queued_at=now,
                 thesis_filename=source.name[:255],
                 thesis_path=str(source),
+                thesis_pdf_path=(
+                    str(thesis_pdf_path) if thesis_pdf_path is not None else None
+                ),
                 guidelines_filename="metodichka.docx",
                 guidelines_path=str(storage_dir / "files" / "metodichka.docx"),
             )
@@ -661,3 +671,209 @@ def test_cleanup_orphaned_temp_dirs_only_old_known(tmp_path: Path) -> None:
     assert fresh_staging.exists()
     assert (winner / "report.json").is_file()
     assert unrelated.exists()
+
+
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_legacy_suffix_selects_docx_only_mode(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Legacy .doc/.odt идут в docx_only и не читают второй PDF-файл."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / f"rabota{suffix}"
+    source.write_bytes(b"legacy document body")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+    calls: list[tuple[Path, Path | None, str]] = []
+
+    def fake_parse(path, pdf_path=None, mode="docx_only", **kwargs):
+        calls.append((Path(path), pdf_path, mode))
+        raise DocumentParsingError("заглушка разбора")
+
+    monkeypatch.setattr(check_pipeline, "parse_document", fake_parse)
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert calls, "parse_document не вызывался"
+    assert calls[0][0] == source
+    assert calls[0][1] is None
+    assert calls[0][2] == "docx_only"
+    assert result.status == "failed"
+    assert result.error_code == "parse_error"
+    assert result.parse_mode == "docx_only"
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_legacy_conversion_failure_gets_conversion_error(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Сбой LibreOffice — отдельный код conversion_error с просьбой пересохранить."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / f"rabota{suffix}"
+    source.write_bytes(b"legacy document body")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+    calls: list[tuple[Path, Path | None, str]] = []
+
+    def failing_parse(path, pdf_path=None, mode="docx_only", **kwargs):
+        calls.append((Path(path), pdf_path, mode))
+        raise DocumentConversionError("soffice завершился с кодом 1")
+
+    monkeypatch.setattr(check_pipeline, "parse_document", failing_parse)
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert calls and calls[0][2] == "docx_only"
+    assert result.status == "failed"
+    assert result.error_code == "conversion_error"
+    assert result.error_message == (
+        "Не удалось сконвертировать документ (.doc/.odt). "
+        "Пересохраните файл в .docx и загрузите снова."
+    )
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed"
+    assert state.error_code == "conversion_error"
+    assert state.stage == "parse"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_runtime_error_from_converter_becomes_conversion_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """RuntimeError конвертера (нет soffice, таймаут) — это сбой конвертации."""
+    import services.document_parsing as parsing
+    from parser.docx import converter as converter_module
+
+    source = tmp_path / "rabota.doc"
+    source.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 legacy body")
+
+    def failing_convert(*args, **kwargs):
+        raise RuntimeError(
+            "LibreOffice недоступен: нет Docker-демона и локального soffice"
+        )
+
+    monkeypatch.setattr(converter_module, "convert_to_docx", failing_convert)
+
+    with pytest.raises(DocumentConversionError) as excinfo:
+        parsing.parse_document(source, mode="docx_only")
+    assert "soffice" in str(excinfo.value).lower()
+
+
+def test_docx_with_thesis_pdf_uses_docx_pdf_mode(
+    pipeline_db, tmp_path: Path
+) -> None:
+    """Загруженный PDF-эталон включает docx_pdf: страницы берутся из PDF."""
+    _engine, session_factory = pipeline_db
+    source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
+    reference = MANUAL_TEST_DIR / DOCUMENTS["smolina"][0]
+    if not source.is_file() or not reference.is_file():
+        pytest.skip("нет файлов ВКР backend/manual_test для пары docx+pdf")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(
+        session_factory, storage_dir, source, thesis_pdf_path=reference
+    )
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed", result.error_message
+    assert result.parse_mode == "docx_pdf"
+    assert result.annotated_path == f"results/{check_id}/annotated.docx"
+    results_dir = _results_dir(storage_dir, check_id)
+    for artifact in ("report.json", "report.md", "run.log", "annotated.docx"):
+        assert (results_dir / artifact).is_file(), artifact
+    payload = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+    assert payload["coverage"]["parse_mode"] == "docx_pdf"
+    assert _check_state(session_factory, check_id).parse_mode == "docx_pdf"
+
+
+def test_pdf_ignores_thesis_pdf(
+    pipeline_db, tmp_path: Path
+) -> None:
+    """Для одиночного .pdf второй файл игнорируется, режим остаётся pdf_only."""
+    _engine, session_factory = pipeline_db
+    source = MANUAL_TEST_DIR / DOCUMENTS["smolina"][0]
+    if not source.is_file():
+        pytest.skip(f"нет файла ВКР backend/manual_test/{source.name}")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(
+        session_factory,
+        storage_dir,
+        source,
+        thesis_pdf_path=MANUAL_TEST_DIR / DOCUMENTS["doc3"][0],
+    )
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed", result.error_message
+    assert result.parse_mode == "pdf_only"
+    assert result.annotated_path == f"results/{check_id}/annotated.pdf"
+    payload = json.loads(
+        (_results_dir(storage_dir, check_id) / "report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["coverage"]["parse_mode"] == "pdf_only"
+
+
+def test_missing_thesis_pdf_fails_as_parse_error(
+    pipeline_db, tmp_path: Path, docx_builder
+) -> None:
+    """Пропавший PDF-эталон даёт parse_error до разбора, без артефактов."""
+    _engine, session_factory = pipeline_db
+    source = docx_builder.build("rabota.docx")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(
+        session_factory,
+        storage_dir,
+        source,
+        thesis_pdf_path=tmp_path / "files" / "thesis.pdf",
+    )
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "parse_error"
+    assert "PDF-эталон" in (result.error_message or "")
+    assert result.parse_mode == "docx_pdf"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_legacy_document_is_annotated_from_converted_docx(
+    pipeline_db, tmp_path: Path, monkeypatch
+) -> None:
+    """Аннотатор получает сконвертированный .docx, артефакт называется .docx."""
+    from docx import Document
+
+    _engine, session_factory = pipeline_db
+    source = tmp_path / "rabota.doc"
+    source.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 legacy body")
+    converted = source.with_suffix(".docx")
+    document = Document()
+    document.add_paragraph("Текст после конвертации")
+    document.save(converted)
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    real_parse = check_pipeline.parse_document
+    parsed_from = []
+
+    def fake_parse(path, pdf_path=None, mode="docx_only", **kwargs):
+        parsed_from.append((Path(path), mode))
+        return real_parse(converted, mode="docx_only")
+
+    annotated_from = []
+    real_annotate = check_pipeline.annotate_document
+
+    def recording_annotate(src, *args, **kwargs):
+        annotated_from.append(Path(src))
+        return real_annotate(src, *args, **kwargs)
+
+    monkeypatch.setattr(check_pipeline, "parse_document", fake_parse)
+    monkeypatch.setattr(check_pipeline, "annotate_document", recording_annotate)
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert parsed_from == [(source, "docx_only")]
+    assert annotated_from == [converted]
+    assert result.status == "completed", result.error_message
+    assert result.annotated_path == f"results/{check_id}/annotated.docx"
+    assert (_results_dir(storage_dir, check_id) / "annotated.docx").is_file()

@@ -1,9 +1,11 @@
 """Единый пайплайн проверки: разбор → правила → отчёт → аннотация → артефакты.
 
 Сервис вызывают воркер очереди и CLI. Он читает строку ``upload_check``, сам
-выбирает режим разбора по суффиксу (``.docx`` → ``docx_only``, ``.pdf`` →
-``pdf_only``; методичка в проверке не участвует), прогоняет движок правил,
-собирает отчёт и аннотированный документ, складывает артефакты в
+выбирает режим разбора по суффиксу (``.docx``/``.doc``/``.odt`` → ``docx_only``,
+``.pdf`` → ``pdf_only``; если рядом лежит загруженный ``thesis_pdf_path``,
+DOCX-форматы разбираются в ``docx_pdf`` с точными страницами; методичка в
+проверке не участвует), прогоняет движок правил, собирает отчёт и
+аннотированный документ, складывает артефакты в
 ``<storage>/results/<check_id>/`` и одной транзакцией фиксирует ``completed``,
 счётчики и строки ``finding``.
 
@@ -40,7 +42,7 @@ from rule_engine import RuleEngine
 from rule_engine.findings import RuleCheckReport
 from rule_engine.rules import RuleSet
 from services.annotation import annotate_document
-from services.document_parsing import parse_document
+from services.document_parsing import DocumentConversionError, parse_document
 from services.rulesets import RulesetSpec, resolve_ruleset_for_check
 from violation_reports import ViolationReport, build_violation_report
 
@@ -63,8 +65,23 @@ PIPELINE_STAGES = ("parse", "rules", "report", "annotation")
 
 _SESSION_FACTORY = Callable[[], Session]
 
-#: Суффикс → режим разбора. Другие форматы в проверку не принимаются.
-_PARSE_MODE_BY_SUFFIX = {".docx": "docx_only", ".pdf": "pdf_only"}
+#: Суффикс → режим разбора. Legacy-форматы конвертируются в .docx.
+_PARSE_MODE_BY_SUFFIX = {
+    ".docx": "docx_only",
+    ".doc": "docx_only",
+    ".odt": "docx_only",
+    ".pdf": "pdf_only",
+}
+
+#: Форматы, для которых загруженный PDF-эталон включает режим ``docx_pdf``.
+#: Для ``.pdf`` второй файл не имеет смысла и игнорируется.
+_DOCX_PAIRABLE_SUFFIXES = frozenset({".docx", ".doc", ".odt"})
+
+#: Текст для ``conversion_error``: пользователю нужен следующий шаг, а не детали LO.
+_CONVERSION_ERROR_MESSAGE = (
+    "Не удалось сконвертировать документ (.doc/.odt). "
+    "Пересохраните файл в .docx и загрузите снова."
+)
 
 #: Категориальная уверенность движка → число в ``finding.confidence``.
 _CONFIDENCE_SCORES = {
@@ -133,6 +150,7 @@ class CheckResult:
 class _CheckRow:
     thesis_path: str
     ruleset_id: Optional[str]
+    thesis_pdf_path: Optional[str] = None
 
 
 def _utcnow() -> datetime:
@@ -334,7 +352,11 @@ def _load_check(session_factory: _SESSION_FACTORY, check_id: str) -> Optional[_C
         check = session.scalar(select(UploadedCheck).where(UploadedCheck.id == check_id))
         if check is None:
             return None
-        return _CheckRow(thesis_path=check.thesis_path, ruleset_id=check.ruleset_id)
+        return _CheckRow(
+            thesis_path=check.thesis_path,
+            ruleset_id=check.ruleset_id,
+            thesis_pdf_path=check.thesis_pdf_path,
+        )
 
 
 def _thesis_source(raw_path: str, storage_dir: Path) -> Path:
@@ -626,11 +648,12 @@ def run_check(
     suffix = source.suffix.lower()
     derived_mode = _PARSE_MODE_BY_SUFFIX.get(suffix)
     active_parse_mode = derived_mode
+    reference_pdf: Optional[Path] = None
 
     if derived_mode is None:
         message = (
             f"Неподдерживаемый формат файла {source.name!r}; "
-            "проверяются только документы .docx и .pdf."
+            "проверяются только документы .docx, .doc, .odt и .pdf."
         )
         return _fail(
             session_factory,
@@ -647,6 +670,11 @@ def run_check(
         )
 
     active_parse_mode = derived_mode
+    # Загруженный PDF-эталон уточняет физические страницы только для DOCX-ветки:
+    # для одиночного .pdf второй файл бессмысленен и не читается.
+    if row.thesis_pdf_path and suffix in _DOCX_PAIRABLE_SUFFIXES:
+        reference_pdf = _thesis_source(row.thesis_pdf_path, storage)
+        active_parse_mode = "docx_pdf"
     if not source.is_file():
         return _fail(
             session_factory,
@@ -673,6 +701,24 @@ def run_check(
             expected_attempt=expected_attempt,
             code="parse_error",
             message=f"Файл проверки пуст: {source.name}.",
+            stage="parse",
+            parse_mode=active_parse_mode,
+            ruleset_id=row.ruleset_id,
+            final_dir=final_dir,
+            staging_dir=None,
+            started_monotonic=started_monotonic,
+        )
+
+    if reference_pdf is not None and not reference_pdf.is_file():
+        return _fail(
+            session_factory,
+            check_id,
+            expected_attempt=expected_attempt,
+            code="parse_error",
+            message=(
+                "Не найден PDF-эталон для точных страниц: "
+                f"{reference_pdf.name}."
+            ),
             stage="parse",
             parse_mode=active_parse_mode,
             ruleset_id=row.ruleset_id,
@@ -735,7 +781,29 @@ def run_check(
     )
     stage_started = time.monotonic()
     try:
-        document = parse_document(source, mode=active_parse_mode)
+        document = parse_document(
+            source,
+            pdf_path=reference_pdf if active_parse_mode == "docx_pdf" else None,
+            mode=active_parse_mode,
+        )
+    except DocumentConversionError as exc:
+        # Сбой LibreOffice — это не «битый файл», а повод пересохранить документ:
+        # отдельный код и текст подсказывают пользователю следующий шаг.
+        logger.warning("Не удалось сконвертировать %s: %s", source, exc)
+        return _fail(
+            session_factory,
+            check_id,
+            expected_attempt=expected_attempt,
+            code="conversion_error",
+            message=_CONVERSION_ERROR_MESSAGE,
+            stage="parse",
+            parse_mode=active_parse_mode,
+            ruleset_id=active_ruleset.ruleset_id,
+            final_dir=final_dir,
+            staging_dir=staging_dir,
+            started_monotonic=started_monotonic,
+            ruleset_version=active_ruleset.ruleset_version,
+        )
     except Exception as exc:
         detail = _describe_exception(exc, source, storage)
         if active_parse_mode == "pdf_only":
@@ -812,9 +880,17 @@ def run_check(
     )
     stage_started = time.monotonic()
     annotated_name = f"annotated{suffix}"
+    annotation_source = source
+    if suffix in {".doc", ".odt", ".rtf"}:
+        # Аннотатор умеет писать только .docx/.pdf: для legacy-формата берём
+        # результат конвертации, иначе writer не откроет исходник как zip.
+        converted = source.with_suffix(".docx")
+        if converted.is_file():
+            annotation_source = converted
+            annotated_name = "annotated.docx"
     try:
         annotation = annotate_document(
-            str(source),
+            str(annotation_source),
             str(staging_dir / annotated_name),
             parsed=document,
             violations=tuple(rule_report.violations),

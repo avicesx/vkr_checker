@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 BASELINE_REVISION = "95f6b91fcc64"
-HEAD_REVISION = "9f3c1d7b5a20"
+HEAD_REVISION = "a1f4c7d92b60"
 
 BASELINE_UPLOAD_CHECK_COLUMNS = [
     "id",
@@ -47,6 +47,7 @@ VARCHAR_COLUMNS = {
     "stage": 32,
     "parse_mode": 32,
     "ruleset_id": 64,
+    "thesis_pdf_path": 1024,
 }
 TEXT_COLUMNS = ("error_message", "report_path", "annotated_path")
 COUNTER_COLUMNS = (

@@ -12,6 +12,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import MAX_FILE_SIZE_BYTES, create_app
+from app.models import UploadedCheck
+
+OLE_COMPOUND_FILE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+ODT_MEDIA_TYPE = b"application/vnd.oasis.opendocument.text"
 
 
 def _docx_bytes(marker: str = "") -> bytes:
@@ -21,6 +25,25 @@ def _docx_bytes(marker: str = "") -> bytes:
         archive.writestr("[Content_Types].xml", "<Types/>")
         archive.writestr("word/document.xml", f"<document>{marker}</document>")
     return buffer.getvalue()
+
+
+def _doc_bytes(marker: bytes = b"") -> bytes:
+    """создаёт синтетический OLE-файл с сигнатурой DOC"""
+    return OLE_COMPOUND_FILE_SIGNATURE + marker + b"\x00" * 504
+
+
+def _odt_bytes(mimetype: bytes = ODT_MEDIA_TYPE) -> bytes:
+    """создаёт синтетический ODF-архив с записью mimetype"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("content.xml", "<office:document-content/>")
+        archive.writestr("mimetype", mimetype)
+    return buffer.getvalue()
+
+
+def _pdf_bytes(marker: str = "") -> bytes:
+    """создаёт минимальный файл с сигнатурой PDF"""
+    return f"%PDF-1.7\n{marker}\n%%EOF\n".encode("utf-8")
 
 
 def _docx_parts(content: bytes) -> dict[str, bytes]:
@@ -115,6 +138,179 @@ def test_upload_accepts_pdf_thesis(tmp_path: Path) -> None:
         check_dir = tmp_path / "store" / "files" / created["id"]
         assert (check_dir / "thesis.pdf").read_bytes() == pdf_content
         assert not (check_dir / "thesis.docx").exists()
+
+
+def test_upload_rejects_rtf_thesis_with_hint(tmp_path: Path) -> None:
+    """отклоняет RTF-ВКР и подсказывает сохранить документ в DOCX"""
+    files = _upload_files()
+    files["thesis"] = (
+        "thesis.rtf",
+        b"{\\rtf1\\ansi\\deff0 test}",
+        "application/rtf",
+    )
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+    assert response.status_code == 415
+    assert (
+        response.json()["detail"]
+        == "формат .rtf не поддерживается, сохраните документ в .docx"
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "stored_name"),
+    [
+        ("thesis.doc", _doc_bytes(b"doc"), "thesis.doc"),
+        ("thesis.odt", _odt_bytes(), "thesis.odt"),
+    ],
+)
+def test_upload_accepts_doc_and_odt_thesis(
+    tmp_path: Path,
+    filename: str,
+    content: bytes,
+    stored_name: str,
+) -> None:
+    """принимает DOC с OLE-сигнатурой и ODT с корректным mimetype"""
+    files = _upload_files()
+    files["thesis"] = (filename, content, "application/octet-stream")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+        assert response.status_code == 201
+        check_dir = tmp_path / "store" / "files" / response.json()["id"]
+        assert (check_dir / stored_name).read_bytes() == content
+        if os.name == "posix":
+            assert stat.S_IMODE((check_dir / stored_name).stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_detail"),
+    [
+        ("thesis.doc", b"not an ole file", "не является корректным документом DOC"),
+        ("thesis.odt", b"not a zip archive", "не является корректным документом ODT"),
+        (
+            "thesis.odt",
+            _odt_bytes(b"application/vnd.oasis.opendocument.spreadsheet"),
+            "не является корректным документом ODT",
+        ),
+    ],
+)
+def test_upload_rejects_broken_doc_and_odt_signatures(
+    tmp_path: Path,
+    filename: str,
+    content: bytes,
+    expected_detail: str,
+) -> None:
+    """отклоняет DOC без OLE-сигнатуры и ODT с чужим mimetype"""
+    files = _upload_files()
+    files["thesis"] = (filename, content, "application/octet-stream")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+    assert response.status_code == 415
+    assert expected_detail in response.json()["detail"]
+
+
+def test_upload_rejects_odt_without_mimetype_entry(tmp_path: Path) -> None:
+    """отклоняет zip-архив без записи mimetype"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("content.xml", "<office:document-content/>")
+    files = _upload_files()
+    files["thesis"] = ("thesis.odt", buffer.getvalue(), "application/octet-stream")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+    assert response.status_code == 415
+    assert "не является корректным документом ODT" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "stored_name"),
+    [
+        ("thesis.docx", _docx_bytes(), "thesis.docx"),
+        ("thesis.doc", _doc_bytes(b"doc"), "thesis.doc"),
+        ("thesis.odt", _odt_bytes(), "thesis.odt"),
+    ],
+)
+def test_upload_stores_optional_thesis_pdf(
+    tmp_path: Path,
+    filename: str,
+    content: bytes,
+    stored_name: str,
+) -> None:
+    """сохраняет необязательную PDF-версию рядом с DOCX/DOC/ODT и пишет путь в БД"""
+    pdf_content = _pdf_bytes("page layout")
+    files = _upload_files()
+    files["thesis"] = (filename, content, "application/octet-stream")
+    files["thesis_pdf"] = ("thesis.pdf", pdf_content, "application/pdf")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+        assert response.status_code == 201
+        created = response.json()
+        check_dir = tmp_path / "store" / "files" / created["id"]
+        assert (check_dir / stored_name).read_bytes() == content
+        assert (check_dir / "thesis.pdf").read_bytes() == pdf_content
+        if os.name == "posix":
+            assert stat.S_IMODE((check_dir / "thesis.pdf").stat().st_mode) == 0o600
+
+        store = client.app.state.check_store
+        with store.session_factory() as session:
+            check = session.get(UploadedCheck, created["id"])
+            assert check is not None
+            assert check.thesis_pdf_path == str(check_dir / "thesis.pdf")
+
+
+def test_upload_rejects_thesis_pdf_alongside_pdf_thesis(tmp_path: Path) -> None:
+    """не разрешает передавать thesis_pdf вместе с PDF-версией ВКР"""
+    files = _upload_files()
+    files["thesis"] = ("thesis.pdf", _pdf_bytes(), "application/pdf")
+    files["thesis_pdf"] = ("thesis.pdf", _pdf_bytes("copy"), "application/pdf")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+    assert response.status_code == 400
+    assert "thesis_pdf" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_detail"),
+    [
+        (
+            "thesis.txt",
+            b"%PDF-1.7\n",
+            "Поле thesis_pdf должно содержать файл .pdf",
+        ),
+        (
+            "thesis.pdf",
+            b"not a pdf",
+            "Поле thesis_pdf не является корректным документом PDF",
+        ),
+    ],
+)
+def test_upload_rejects_invalid_thesis_pdf(
+    tmp_path: Path,
+    filename: str,
+    content: bytes,
+    expected_detail: str,
+) -> None:
+    """отклоняет thesis_pdf с чужим расширением или без сигнатуры PDF"""
+    files = _upload_files()
+    files["thesis_pdf"] = (filename, content, "application/octet-stream")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+    assert response.status_code == 415
+    assert expected_detail in response.json()["detail"]
 
 
 @pytest.mark.parametrize(
