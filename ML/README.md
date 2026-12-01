@@ -35,8 +35,30 @@ python docx_parser.py ВКР.docx
 ## Тесты
 
 ```bash
-python -m pytest tests -q     # 186 тестов
+cd ML && python -m pytest tests -q     # 186 тестов
 ```
+
+Тесты запускаются из каталога `ML` и входят в CI отдельным заданием
+`.github/workflows/tests.yml` (job `ml-tests`): для них достаточно
+`backend/requirements-dev.txt` — Ollama и pdfplumber нужны только при живом
+извлечении и разборе PDF, тесты их не вызывают.
+
+## Контракт формата
+
+Единый источник — `RULES_CONTRACT.md` в корне репозитория. Из него
+генерируется `contract_registry.py`:
+
+```bash
+python build_contract_registry.py
+```
+
+Расхождение реестра с контрактом ловит `tests/test_contract_models.py`.
+
+## Что не хранится в репозитории
+
+Результаты прогонов — `*_parsed.json` (разбор ВКР), `ext_*.json` (извлечённые
+наборы правил), `report_*_union.json` (отчёты проверки) и
+`schemas/*.schema.json` — в `.gitignore`: их получают запуском скриптов.
 
 ## Заметки
 

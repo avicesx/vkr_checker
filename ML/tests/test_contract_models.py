@@ -18,7 +18,7 @@ import build_contract_registry as gen
 import contract_registry as reg
 from contract_models import RULE_MODELS, RuleSet, validate_ruleset
 
-CONTRACT_PATH = Path(__file__).parent.parent / "RULES_CONTRACT.md"
+CONTRACT_PATH = Path(__file__).resolve().parents[2] / "RULES_CONTRACT.md"
 
 
 # ----------------------------------------------------------------------------

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-CONTRACT_PATH = Path(__file__).parent / "RULES_CONTRACT.md"
+CONTRACT_PATH = Path(__file__).resolve().parent.parent / "RULES_CONTRACT.md"
 REGISTRY_PATH = Path(__file__).parent / "contract_registry.py"
 
 EXPECTED_COUNTS = {

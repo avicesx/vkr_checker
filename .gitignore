@@ -40,3 +40,10 @@ backend/out/
 # Рабочие документы команды не версионируются — читаются локально
 /docs/
 .methodic_cache/
+
+# ML: результаты прогонов (разбор ВКР, извлечение правил, отчёты, JSON-схема)
+# генерируются заново и в репозитории не нужны
+ML/*_parsed.json
+ML/ext_*.json
+ML/report_*_union.json
+ML/schemas/*.schema.json
