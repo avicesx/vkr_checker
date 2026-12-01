@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select, text
@@ -16,6 +19,19 @@ from app.models import UploadedCheck
 from app.rule_types import seed_rule_types
 
 from .models import CheckResponse, CheckStatus
+
+#: Служебные поля отчёта, которые не должны попадать в ответ API.
+INTERNAL_REPORT_PATH_KEYS = frozenset(
+    {"report_path", "annotated_path", "thesis_path", "guidelines_path"}
+)
+
+
+class CheckNotFoundError(LookupError):
+    """Проверка с указанным идентификатором не найдена."""
+
+
+class CheckNotReadyError(RuntimeError):
+    """Результат проверки ещё не готов или его артефакты недоступны."""
 
 
 class CheckStore:
@@ -54,9 +70,11 @@ class CheckStore:
     ) -> CheckResponse:
         check_id = str(uuid4())
         created_at = datetime.now(timezone.utc)
+        queued_at = datetime.now(timezone.utc)
         temporary_dir = Path(tempfile.mkdtemp(prefix=".upload-", dir=self.files_dir))
         final_dir = self.files_dir / check_id
-        thesis_path = final_dir / "thesis.docx"
+        thesis_extension = Path(thesis_filename).suffix.lower() or ".docx"
+        thesis_path = final_dir / f"thesis{thesis_extension}"
         guidelines_extension = Path(guidelines_filename).suffix.lower()
         guidelines_path = final_dir / f"guidelines{guidelines_extension}"
 
@@ -73,8 +91,9 @@ class CheckStore:
                 session.add(
                     UploadedCheck(
                         id=check_id,
-                        status=CheckStatus.UPLOADED.value,
+                        status=CheckStatus.QUEUED.value,
                         created_at=created_at,
+                        queued_at=queued_at,
                         thesis_filename=thesis_filename,
                         thesis_path=str(final_dir / thesis_path.name),
                         guidelines_filename=guidelines_filename,
@@ -88,8 +107,16 @@ class CheckStore:
 
         return CheckResponse(
             id=check_id,
-            status=CheckStatus.UPLOADED,
+            status=CheckStatus.QUEUED,
             created_at=created_at,
+            queued_at=queued_at,
+            attempts=0,
+            total_findings=0,
+            error_count=0,
+            warning_count=0,
+            advice_count=0,
+            unchecked_count=0,
+            result_available=False,
         )
 
     def get_check(self, check_id: str) -> CheckResponse | None:
@@ -99,8 +126,122 @@ class CheckStore:
             )
             if check is None:
                 return None
-            return CheckResponse(
-                id=check.id,
-                status=CheckStatus(check.status),
-                created_at=check.created_at,
+            return self._to_response(check)
+
+    def read_report(self, check_id: str) -> dict[str, Any]:
+        """Возвращает JSON-отчёт готовой проверки без служебных путей."""
+        check = self._require_completed_check(check_id)
+        report_path = self._resolve_stored_file(check.report_path)
+        if report_path is None:
+            raise CheckNotReadyError("Отчёт проверки недоступен")
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CheckNotReadyError("Отчёт проверки недоступен") from exc
+        if not isinstance(report, dict):
+            raise CheckNotReadyError("Отчёт проверки недоступен")
+        return self._without_storage_paths(report)
+
+    def get_annotated_file(self, check_id: str) -> tuple[Path, str]:
+        """Возвращает путь к размеченному документу и имя для скачивания."""
+        check = self._require_completed_check(check_id)
+        annotated_path = self._resolve_stored_file(check.annotated_path)
+        if annotated_path is None:
+            raise CheckNotReadyError("Размеченный документ недоступен")
+        return annotated_path, self._download_filename(check.thesis_filename, annotated_path)
+
+    def _require_completed_check(self, check_id: str) -> UploadedCheck:
+        with self.session_factory() as session:
+            check = session.scalar(
+                select(UploadedCheck).where(UploadedCheck.id == check_id)
             )
+            if check is None:
+                raise CheckNotFoundError("Проверка не найдена")
+            if CheckStatus(check.status) is not CheckStatus.COMPLETED:
+                raise CheckNotReadyError("Результат проверки ещё не готов")
+            session.expunge(check)
+            return check
+
+    def _to_response(self, check: UploadedCheck) -> CheckResponse:
+        """Собирает ответ статуса; признак готовности требует оба артефакта."""
+        check_status = CheckStatus(check.status)
+        result_available = (
+            check_status is CheckStatus.COMPLETED
+            and self._resolve_stored_file(check.report_path) is not None
+            and self._resolve_stored_file(check.annotated_path) is not None
+        )
+        return CheckResponse(
+            id=check.id,
+            status=check_status,
+            created_at=check.created_at,
+            stage=check.stage,
+            attempts=check.attempts,
+            total_findings=check.total_findings,
+            error_count=check.error_count,
+            warning_count=check.warning_count,
+            advice_count=check.advice_count,
+            unchecked_count=check.unchecked_count,
+            result_available=result_available,
+            error_code=check.error_code,
+            error_message=check.error_message,
+            queued_at=check.queued_at,
+            started_at=check.started_at,
+            finished_at=check.finished_at,
+        )
+
+    def _resolve_stored_file(self, stored_path: str | None) -> Path | None:
+        """Проверяет, что путь из БД существует и не выходит за каталог хранилища."""
+        if not stored_path:
+            return None
+        candidate = Path(stored_path)
+        if not candidate.is_absolute():
+            candidate = self.storage_dir / candidate
+        try:
+            resolved = candidate.resolve()
+            storage_root = self.storage_dir.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(storage_root) or not resolved.is_file():
+            return None
+        return resolved
+
+    def _without_storage_paths(self, value: Any) -> Any:
+        """Убирает из отчёта служебные поля и абсолютные пути хранилища."""
+        if isinstance(value, dict):
+            return {
+                key: self._without_storage_paths(item)
+                for key, item in value.items()
+                if key not in INTERNAL_REPORT_PATH_KEYS
+            }
+        if isinstance(value, list):
+            return [self._without_storage_paths(item) for item in value]
+        if isinstance(value, str):
+            for prefix in self._storage_path_prefixes():
+                value = re.sub(
+                    rf"{re.escape(prefix)}[^\s\"']*",
+                    "",
+                    value,
+                )
+            return value
+        return value
+
+    def _storage_path_prefixes(self) -> tuple[str, ...]:
+        prefixes = {str(self.storage_dir)}
+        try:
+            prefixes.add(str(self.storage_dir.resolve()))
+        except OSError:
+            pass
+        return tuple(sorted(prefixes, key=len, reverse=True))
+
+    @staticmethod
+    def _download_filename(thesis_filename: str | None, annotated_path: Path) -> str:
+        """Строит безопасное имя вида <stem>_annotated.<ext> для Content-Disposition."""
+        raw_name = PurePosixPath((thesis_filename or "").replace("\\", "/")).name
+        stem = Path(raw_name).stem
+        forbidden = set('/\\:*?"<>|')
+        safe_stem = "".join(
+            character
+            for character in stem
+            if character.isprintable() and character not in forbidden
+        ).strip(" .")
+        return f"{safe_stem or 'document'}_annotated{annotated_path.suffix.lower()}"

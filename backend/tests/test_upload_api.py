@@ -73,8 +73,10 @@ def test_upload_creates_check_and_status_is_retrievable(
 
         assert response.status_code == 201
         created = response.json()
-        assert created["status"] == "uploaded"
+        assert created["status"] == "queued"
         assert created["id"]
+        assert created["queued_at"] is not None
+        assert created["result_available"] is False
 
         status_response = client.get(f"/api/v1/checks/{created['id']}")
 
@@ -97,20 +99,38 @@ def test_upload_stores_pdf_guidelines_without_conversion(tmp_path: Path) -> None
         assert not (check_dir / "guidelines.docx").exists()
 
 
+def test_upload_accepts_pdf_thesis(tmp_path: Path) -> None:
+    """принимает PDF-ВКР, ставит проверку в очередь и сохраняет расширение"""
+    pdf_content = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+    files = _upload_files()
+    files["thesis"] = ("thesis.pdf", pdf_content, "application/pdf")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+        assert response.status_code == 201
+        created = response.json()
+        assert created["status"] == "queued"
+        assert created["queued_at"] is not None
+        check_dir = tmp_path / "store" / "files" / created["id"]
+        assert (check_dir / "thesis.pdf").read_bytes() == pdf_content
+        assert not (check_dir / "thesis.docx").exists()
+
+
 @pytest.mark.parametrize(
     ("filename", "content", "content_type"),
     [
-        ("thesis.pdf", b"%PDF-1.7", "application/pdf"),
         ("thesis.txt", b"plain text", "text/plain"),
+        ("thesis.exe", b"MZ\\x90\\x00", "application/octet-stream"),
     ],
 )
-def test_upload_rejects_non_docx_thesis(
+def test_upload_rejects_unsupported_thesis_extension(
     tmp_path: Path,
     filename: str,
     content: bytes,
     content_type: str,
 ) -> None:
-    """отклоняет ВКР с расширением, отличным от DOCX"""
+    """отклоняет ВКР с расширением, отличным от DOCX и PDF"""
     files = _upload_files()
     files["thesis"] = (filename, content, content_type)
 
@@ -118,7 +138,19 @@ def test_upload_rejects_non_docx_thesis(
         response = client.post("/api/v1/checks", files=files)
 
     assert response.status_code == 415
-    assert "Поле thesis должно содержать файл .docx" in response.json()["detail"]
+    assert "Поле thesis должно содержать файл .docx или .pdf" in response.json()["detail"]
+
+
+def test_upload_rejects_broken_pdf_thesis(tmp_path: Path) -> None:
+    """отклоняет PDF-ВКР без сигнатуры PDF ещё на этапе загрузки"""
+    files = _upload_files()
+    files["thesis"] = ("thesis.pdf", b"not a pdf", "application/pdf")
+
+    with _client(tmp_path) as client:
+        response = client.post("/api/v1/checks", files=files)
+
+    assert response.status_code == 415
+    assert "Поле thesis не является корректным документом PDF" in response.json()["detail"]
 
 
 def test_upload_rejects_unsupported_guidelines_extension(tmp_path: Path) -> None:
@@ -388,4 +420,4 @@ def test_api_can_save_and_read_checks_in_postgresql(tmp_path: Path) -> None:
         status_response = client.get(f"/api/v1/checks/{check_id}")
 
     assert status_response.status_code == 200
-    assert status_response.json()["status"] == "uploaded"
+    assert status_response.json()["status"] == "queued"
