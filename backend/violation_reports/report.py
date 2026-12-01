@@ -39,6 +39,17 @@ from rule_engine.verification import (
 ParseMode = Literal["docx_only", "pdf_only", "docx_pdf"]
 """режим разбора, от которого зависит точность номеров страниц в отчёте"""
 
+PaginationSource = Literal[
+    "pdf_exact", "docx_native_breaks", "geometric_fallback", "unknown"
+]
+"""источник пагинации: точные номера страниц даёт только эталонный PDF"""
+
+_PAGINATION_SOURCES: dict[str, PaginationSource] = {
+    "pdf_exact": "pdf_exact",
+    "docx_native_breaks": "docx_native_breaks",
+    "geometric_fallback": "geometric_fallback",
+}
+
 
 class ReportCategory(str, Enum):
     """категории для группировки нарушений в отчёте"""
@@ -211,12 +222,19 @@ class ReportCoverage(BaseModel):
         default="docx_only",
         description="Режим разбора: от него зависит точность номеров страниц",
     )
+    pagination_source: PaginationSource = Field(
+        default="unknown",
+        description=(
+            "Источник пагинации: номера страниц точные только при pdf_exact, "
+            "при геометрической оценке они приблизительные"
+        ),
+    )
 
 
 class ViolationReport(BaseModel):
     """отчёт для страницы результата или скачивания в Markdown"""
 
-    schema_version: str = "2.1"
+    schema_version: str = "2.2"
     document_name: str
     generated_at: datetime
     summary: ViolationSummary
@@ -890,8 +908,26 @@ def build_violation_report(
         document.meta.filename,
         violations,
         generated_at or datetime.now(timezone.utc),
-        _build_coverage(assessments, violations, mode),
+        _build_coverage(
+            assessments,
+            violations,
+            mode,
+            _pagination_source(document),
+        ),
     )
+
+
+def _pagination_source(document: object) -> PaginationSource:
+    """источник пагинации документа: по нему видно, точные ли номера страниц.
+
+    Поля в meta нет только у старых payload, для них источник считается
+    неизвестным и отчёт говорит о страницах осторожно.
+    """
+    meta = getattr(document, "meta", None)
+    value = getattr(meta, "pagination_source", None)
+    if isinstance(value, str):
+        return _PAGINATION_SOURCES.get(value, "unknown")
+    return "unknown"
 
 
 def _build_rule_violation(
@@ -1259,6 +1295,7 @@ def _build_coverage(
     assessments: Iterable[RuleAssessment],
     violations: Iterable[Violation],
     mode: str,
+    pagination_source: PaginationSource = "unknown",
 ) -> ReportCoverage:
     """считает покрытие правил и типы замечаний движка.
 
@@ -1307,6 +1344,7 @@ def _build_coverage(
         rule_findings=rule_findings,
         parser_findings=parser_findings,
         parse_mode=mode,
+        pagination_source=pagination_source,
     )
 
 

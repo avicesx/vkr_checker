@@ -78,7 +78,7 @@ class _Item:
 def render_user_markdown(report: ViolationReport) -> str:
     """Собирает пользовательский Markdown по готовому отчёту о нарушениях."""
     items = _collect_items(report)
-    mode = _parse_mode(report)
+    approximate_pages = _pages_are_approximate(report)
     lines: list[str] = [
         f"# Проверка документа «{_document_label(report.document_name)}»",
         "",
@@ -89,7 +89,7 @@ def render_user_markdown(report: ViolationReport) -> str:
     if document_items:
         lines.extend(
             _item_section(
-                f"## {_DOCUMENT_SECTION_TITLE}", document_items, mode
+                f"## {_DOCUMENT_SECTION_TITLE}", document_items, approximate_pages
             )
         )
     lines.extend(_start_section(items))
@@ -101,7 +101,9 @@ def render_user_markdown(report: ViolationReport) -> str:
         category_items = by_category.get(category)
         if category_items:
             lines.extend(
-                _item_section(f"## {category_title(category)}", category_items, mode)
+                _item_section(
+                    f"## {category_title(category)}", category_items, approximate_pages
+                )
             )
     lines.extend(_manual_section(report, items))
     return "\n".join(lines).rstrip() + "\n"
@@ -230,7 +232,9 @@ def _start_section(items: Sequence[_Item]) -> list[str]:
     return lines
 
 
-def _item_section(title: str, items: Sequence[_Item], mode: str) -> list[str]:
+def _item_section(
+    title: str, items: Sequence[_Item], approximate_pages: bool
+) -> list[str]:
     """Раздел отчёта с пунктами по правилам."""
     ordered = sorted(
         items, key=lambda item: (_KIND_RANK.get(item.kind, 3), -item.count)
@@ -239,12 +243,12 @@ def _item_section(title: str, items: Sequence[_Item], mode: str) -> list[str]:
     for item in ordered:
         lines.append(f"### {item.title}")
         lines.append("")
-        lines.append(_item_paragraph(item, mode))
+        lines.append(_item_paragraph(item, approximate_pages))
         lines.append("")
     return lines
 
 
-def _item_paragraph(item: _Item, mode: str) -> str:
+def _item_paragraph(item: _Item, approximate_pages: bool) -> str:
     """Один абзац пункта: сколько найдено, что обнаружено, где и что делать."""
     parts = [
         f"Найдено {item.count} "
@@ -259,7 +263,7 @@ def _item_paragraph(item: _Item, mode: str) -> str:
         parts.append(discovered)
     parts.extend(_examples(item))
     if not item.is_document_level:
-        places = _places(item, mode)
+        places = _places(item, approximate_pages)
         if places:
             parts.append(places)
     action = _recommendation(item)
@@ -358,8 +362,8 @@ def _examples(item: _Item) -> list[str]:
     ]
 
 
-def _places(item: _Item, mode: str) -> Optional[str]:
-    """Строка с номерами страниц: для DOCX они оценочные."""
+def _places(item: _Item, approximate_pages: bool) -> Optional[str]:
+    """Строка с номерами страниц: без точной пагинации они примерные."""
     pages: list[int] = []
     for violation in item.violations:
         for location in _locations(violation):
@@ -370,7 +374,7 @@ def _places(item: _Item, mode: str) -> Optional[str]:
         return None
     pages.sort()
     shown = pages[:_MAX_PLACES]
-    prefix = "Места — примерно стр. " if mode == "docx_only" else "Места — стр. "
+    prefix = "Места — примерно стр. " if approximate_pages else "Места — стр. "
     text = prefix + ", ".join(str(page) for page in shown)
     if len(pages) > _MAX_PLACES:
         text = f"{text} и ещё {len(pages) - _MAX_PLACES}"
@@ -483,6 +487,19 @@ def _is_document_level(violation: Violation) -> bool:
         location.scope == "document" and location.page_start is None
         for location in _locations(violation)
     )
+
+
+def _pages_are_approximate(report: ViolationReport) -> bool:
+    """Страницы примерные, пока пагинацию не подтвердил эталонный PDF.
+
+    Признак берётся из источника пагинации, а не из режима разбора: в docx_pdf
+    литеральная сверка может не сойтись, и страницы тогда взяты из геометрии
+    PDF, то есть такие же примерные, как в docx_only.
+    """
+    source = getattr(report.coverage, "pagination_source", "unknown")
+    if source and source != "unknown":
+        return source != "pdf_exact"
+    return _parse_mode(report) == "docx_only"
 
 
 def _parse_mode(report: ViolationReport) -> str:

@@ -26,7 +26,9 @@ from sqlalchemy.exc import ProgrammingError
 
 import services.check_pipeline as check_pipeline
 from annotation.models import AnnotationError
+from api.storage import CheckStore
 from app import queue
+from app.artifact_names import user_report_filename
 from app.database import create_database_engine, create_session_factory
 from app.migrations import apply_migrations
 from app.models import Finding, UploadedCheck
@@ -166,6 +168,19 @@ def _new_check(session_factory, storage_dir: Path, source: Path) -> str:
     return check_id
 
 
+def _synthetic_docx(path: Path) -> Path:
+    """Настоящий DOCX python-docx: валидный пакет и для парсера, и для аннотатора."""
+    from docx import Document
+    from docx.shared import Pt
+
+    document = Document()
+    run = document.add_paragraph().add_run("Проверяемый текст работы.")
+    run.font.name = "Arial"
+    run.font.size = Pt(10)
+    document.save(str(path))
+    return path
+
+
 def _check_state(session_factory, check_id: str) -> SimpleNamespace:
     with session_factory() as session:
         check = session.get(UploadedCheck, check_id)
@@ -220,17 +235,27 @@ def _assert_artifacts(
     *,
     expected_total: int,
     parse_mode: str,
+    thesis_filename: str,
 ) -> None:
     results_dir = _results_dir(storage_dir, result.check_id)
     suffix = ".docx" if parse_mode == "docx_only" else ".pdf"
+    user_report_name = user_report_filename(thesis_filename)
+    #: Пользовательский отчёт лежит рядом с машиночитаемым и пишется всегда.
+    artifacts = (
+        "report.json",
+        "report.md",
+        "run.log",
+        user_report_name,
+        f"annotated{suffix}",
+    )
     assert result.report_path == f"results/{result.check_id}/report.json"
     assert result.annotated_path == f"results/{result.check_id}/annotated{suffix}"
-    for artifact in ("report.json", "report.md", "run.log", f"annotated{suffix}"):
+    for artifact in artifacts:
         assert (results_dir / artifact).is_file(), artifact
 
     if os.name == "posix":
         assert stat.S_IMODE(results_dir.stat().st_mode) == 0o700
-        for artifact in ("report.json", "report.md", "run.log", f"annotated{suffix}"):
+        for artifact in artifacts:
             assert stat.S_IMODE((results_dir / artifact).stat().st_mode) == 0o600
 
     payload = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
@@ -243,6 +268,12 @@ def _assert_artifacts(
     assert f"check_id: {result.check_id}" in run_log
     assert f"ruleset: {result.ruleset_id}" in run_log
     assert "losses=0" in run_log
+    assert user_report_name in run_log
+
+    user_markdown = (results_dir / user_report_name).read_text(encoding="utf-8")
+    assert user_markdown.startswith("# Проверка документа «")
+    for technical_id in ("p_", "rule_id", "tbl_"):
+        assert technical_id not in user_markdown
 
 
 @pytest.mark.parametrize(
@@ -310,6 +341,7 @@ def test_pipeline_counts_match_cli(
         result,
         expected_total=expected_total,
         parse_mode=parse_mode,
+        thesis_filename=source.name,
     )
 
 
@@ -342,6 +374,7 @@ def test_rerun_does_not_duplicate_findings(pipeline_db, tmp_path: Path) -> None:
         second,
         expected_total=EXPECTED_BASE["doc3"],
         parse_mode="docx_only",
+        thesis_filename=source.name,
     )
 
 
@@ -547,6 +580,68 @@ def test_unknown_ruleset_fails_as_ruleset_error(
     assert _check_state(session_factory, check_id).status == "failed"
     assert _findings(session_factory, check_id) == []
     _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_pipeline_writes_user_markdown_artifact(
+    pipeline_db, tmp_path: Path
+) -> None:
+    """Пользовательский Markdown лежит рядом с JSON и размеченным документом."""
+    _engine, session_factory = pipeline_db
+    source = _synthetic_docx(tmp_path / "Очень важная работа.docx")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed", result.error_message
+    results_dir = _results_dir(storage_dir, check_id)
+    markdown_name = user_report_filename(source.name)
+    markdown_path = results_dir / markdown_name
+    assert markdown_path.is_file()
+    body = markdown_path.read_text(encoding="utf-8")
+    assert body.startswith("# Проверка документа «")
+    first_line = body.splitlines()[0]
+    # Заголовок берёт исходное имя работы, а не имя файла в хранилище.
+    assert first_line == "# Проверка документа «Очень важная работа»"
+    assert "thesis" not in first_line
+    for technical_id in ("p_", "rule_id", "tbl_"):
+        assert technical_id not in body
+    # Пользовательский отчёт не заменяет машиночитаемый: оба лежат рядом.
+    report_json = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+    assert report_json["document_name"] == "Очень важная работа"
+    assert (results_dir / "report.md").is_file()
+    assert markdown_name in (results_dir / "run.log").read_text(encoding="utf-8")
+    # Имя файла для скачивания совпадает с записанным артефактом.
+    store = CheckStore(storage_dir, _engine, session_factory)
+    assert store.report_markdown_download_name(check_id) == markdown_name
+    assert store.read_report_markdown(check_id) == markdown_path.read_bytes()
+
+
+def test_pipeline_keeps_json_when_user_markdown_fails(
+    pipeline_db, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Сбой рендера Markdown не валит проверку: JSON остаётся, пишется warning."""
+    _engine, session_factory = pipeline_db
+    source = _synthetic_docx(tmp_path / "rabota.docx")
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    def _broken_render(report):
+        raise RuntimeError("рендер недоступен")
+
+    monkeypatch.setattr(check_pipeline, "render_user_markdown", _broken_render)
+    caplog.set_level("WARNING", logger="services.check_pipeline")
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed"
+    results_dir = _results_dir(storage_dir, check_id)
+    markdown_name = user_report_filename(source.name)
+    assert not (results_dir / markdown_name).exists()
+    assert (results_dir / "report.json").is_file()
+    assert (results_dir / "annotated.docx").is_file()
+    assert markdown_name not in (results_dir / "run.log").read_text(encoding="utf-8")
+    assert "Markdown" in caplog.text
 
 
 def test_annotation_error_is_classified_and_cleaned(

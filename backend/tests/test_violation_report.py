@@ -1063,11 +1063,17 @@ def test_header_totals_reconcile_engine_and_parser_findings() -> None:
 
 
 def test_coverage_keeps_legacy_fields_and_schema_version() -> None:
-    """схема 2.1 сохраняет старые поля покрытия для обратной совместимости"""
+    """схема 2.2 сохраняет старые поля покрытия для обратной совместимости"""
     report = _tiered_report()
     payload = report.model_dump(mode="json")
 
-    assert payload["schema_version"] == "2.1"
+    assert payload["schema_version"] == "2.2"
+    assert payload["coverage"]["pagination_source"] in {
+        "pdf_exact",
+        "docx_native_breaks",
+        "geometric_fallback",
+        "unknown",
+    }
     legacy = payload["coverage"]
     for field in ("failed", "not_assessed", "not_assessed_rules"):
         assert field in legacy
@@ -1085,6 +1091,20 @@ def test_coverage_keeps_legacy_fields_and_schema_version() -> None:
         "widow_control_body",
         "table_layout_borders",
     }
+
+
+def test_report_keeps_pagination_source_from_document() -> None:
+    """источник пагинации попадает в покрытие: от него зависит точность страниц"""
+    for expected in ("pdf_exact", "docx_native_breaks", "geometric_fallback"):
+        document = _sample_parser_result()
+        document.meta.pagination_source = expected
+        report = build_violation_report(
+            document,
+            _rule_report([], []),
+            generated_at=datetime(2026, 11, 6, tzinfo=timezone.utc),
+        )
+
+        assert report.coverage.pagination_source == expected
 
 
 def test_paragraph_page_break_recommendation_is_opposite_to_section() -> None:

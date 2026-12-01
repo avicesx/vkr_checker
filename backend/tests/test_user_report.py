@@ -110,10 +110,11 @@ def _report(
     violations: list[Violation],
     *,
     parse_mode: str = "docx_only",
+    pagination_source: str | None = None,
     unchecked: list[UncheckedRule] | None = None,
     not_assessed: list[NotAssessedRule] | None = None,
 ) -> ViolationReport:
-    """собирает отчёт с готовыми замечаниями и заданным режимом разбора"""
+    """собирает отчёт с готовыми замечаниями, режимом разбора и источником страниц"""
     groups: list[ViolationGroup] = []
     for violation in violations:
         matching = [
@@ -142,7 +143,11 @@ def _report(
         severity_counts[violation.severity] += violation.count
     unchecked_rules = list(unchecked or [])
     not_assessed_rules = list(not_assessed or [])
+    source = pagination_source or (
+        "pdf_exact" if parse_mode in ("pdf_only", "docx_pdf") else "geometric_fallback"
+    )
     coverage = ReportCoverage(
+        pagination_source=source,
         rules_assessed=len(unchecked_rules) + len(not_assessed_rules),
         not_assessed=len(not_assessed_rules),
         not_assessed_rules=not_assessed_rules,
@@ -276,13 +281,36 @@ def test_places_are_approximate_for_docx_only() -> None:
 
 
 def test_places_are_exact_for_pdf_and_mixed_modes() -> None:
-    """для PDF и совместного разбора номера страниц точные"""
+    """при подтверждённой PDF пагинации номера страниц точные"""
     violations = [_violation(pages=(4, 6, 8))]
 
     for mode in ("pdf_only", "docx_pdf"):
-        markdown = _render(violations, parse_mode=mode)
+        markdown = _render(violations, parse_mode=mode, pagination_source="pdf_exact")
         assert "Места — стр. 4, 6, 8." in markdown
         assert "примерно" not in markdown
+
+
+def test_places_are_approximate_for_geometric_fallback_in_docx_pdf() -> None:
+    """в docx_pdf без сверки с PDF страницы из геометрии, значит примерные"""
+    violations = [_violation(pages=(4, 6, 8))]
+
+    markdown = _render(
+        violations, parse_mode="docx_pdf", pagination_source="geometric_fallback"
+    )
+
+    assert "Места — примерно стр. 4, 6, 8." in markdown
+    assert "Места — стр." not in markdown
+
+
+def test_places_are_approximate_for_native_docx_breaks() -> None:
+    """маркеры разрыва Word тоже не дают точных номеров страниц"""
+    violations = [_violation(pages=(4,))]
+
+    markdown = _render(
+        violations, parse_mode="docx_pdf", pagination_source="docx_native_breaks"
+    )
+
+    assert "Места — примерно стр. 4." in markdown
 
 
 def test_places_are_limited_to_six_numbers() -> None:

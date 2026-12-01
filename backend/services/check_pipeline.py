@@ -34,6 +34,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app import queue
+from app.artifact_names import document_stem, user_report_filename
 from app.models import Finding, UploadedCheck
 from parser.core.schema import ParsedDocument
 from rule_engine import RuleEngine
@@ -42,7 +43,11 @@ from rule_engine.rules import RuleSet
 from services.annotation import annotate_document
 from services.document_parsing import parse_document
 from services.rulesets import RulesetSpec, resolve_ruleset_for_check
-from violation_reports import ViolationReport, build_violation_report
+from violation_reports import (
+    ViolationReport,
+    build_violation_report,
+    render_user_markdown,
+)
 
 __all__ = [
     "CheckPipelineError",
@@ -132,6 +137,7 @@ class CheckResult:
 @dataclass(frozen=True, slots=True)
 class _CheckRow:
     thesis_path: str
+    thesis_filename: str
     ruleset_id: Optional[str]
 
 
@@ -334,7 +340,11 @@ def _load_check(session_factory: _SESSION_FACTORY, check_id: str) -> Optional[_C
         check = session.scalar(select(UploadedCheck).where(UploadedCheck.id == check_id))
         if check is None:
             return None
-        return _CheckRow(thesis_path=check.thesis_path, ruleset_id=check.ruleset_id)
+        return _CheckRow(
+            thesis_path=check.thesis_path,
+            thesis_filename=check.thesis_filename,
+            ruleset_id=check.ruleset_id,
+        )
 
 
 def _thesis_source(raw_path: str, storage_dir: Path) -> Path:
@@ -555,7 +565,11 @@ def _run_log(
     advice_count: int,
     unchecked_count: int,
     annotation: Any,
+    report_markdown_name: Optional[str] = None,
 ) -> str:
+    artifacts = ["report.json", "report.md", f"annotated{source.suffix.lower()}"]
+    if report_markdown_name:
+        artifacts.append(report_markdown_name)
     lines = [
         f"check_id: {check_id}",
         f"source: {source.name}",
@@ -574,7 +588,7 @@ def _run_log(
             f"placed={annotation.findings_anchored} "
             f"unplaced={annotation.findings_unplaced} losses={annotation.losses}"
         ),
-        "artifacts: report.json, report.md, annotated" + source.suffix.lower(),
+        "artifacts: " + ", ".join(artifacts),
     ]
     return "\n".join(lines) + "\n"
 
@@ -807,6 +821,13 @@ def run_check(
         )
     durations["report"] = time.monotonic() - stage_started
 
+    # Парсер называет документ по файлу в хранилище (thesis.docx или thesis.pdf),
+    # а в отчёте должно стоять исходное имя загруженной работы. Переопределяем
+    # его до записи артефактов: имя попадёт в JSON, оба Markdown и заголовок.
+    report = report.model_copy(
+        update={"document_name": document_stem(row.thesis_filename)}
+    )
+
     _enter_stage(
         session_factory, check_id, "annotation", expected_attempt, staging_dir
     )
@@ -849,11 +870,33 @@ def run_check(
         )
 
     finished_at = _utcnow()
+    user_report_name = user_report_filename(row.thesis_filename)
+    report_markdown_name: Optional[str] = None
     try:
         (staging_dir / "report.json").write_text(
             report.model_dump_json(indent=2), encoding="utf-8"
         )
         (staging_dir / "report.md").write_text(report.to_markdown(), encoding="utf-8")
+        try:
+            (staging_dir / user_report_name).write_text(
+                render_user_markdown(report), encoding="utf-8"
+            )
+        except Exception:
+            # Пользовательский отчёт — дополнение к JSON: его сбой не должен
+            # делать проверку неуспешной, иначе пользователь потеряет и находки.
+            # Недописанный файл убираем, чтобы не отдать его через API.
+            try:
+                (staging_dir / user_report_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            logger.warning(
+                "Проверка %s: не удалось сформировать пользовательский "
+                "Markdown-отчёт, остаётся JSON",
+                check_id,
+                exc_info=True,
+            )
+        else:
+            report_markdown_name = user_report_name
         (staging_dir / "run.log").write_text(
             _run_log(
                 check_id=check_id,
@@ -869,6 +912,7 @@ def run_check(
                 advice_count=advice_count,
                 unchecked_count=unchecked_count,
                 annotation=annotation,
+                report_markdown_name=report_markdown_name,
             ),
             encoding="utf-8",
         )
