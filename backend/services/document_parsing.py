@@ -34,6 +34,7 @@ from parser.core.mode import (
 from parser.core.schema import (
     DocumentCapabilities,
     PageCountInfo,
+    ParagraphBlock,
     ParsedDocument,
     SourceInfo,
 )
@@ -48,6 +49,29 @@ DOCX_SUFFIXES: frozenset[str] = frozenset({".docx", ".doc", ".rtf", ".odt"})
 
 #: Расширения, допустимые для PDF-источника.
 PDF_SUFFIXES: frozenset[str] = frozenset({".pdf"})
+
+#: Legacy-форматы, которые перед разбором конвертируются LibreOffice в .docx.
+LEGACY_SUFFIXES: frozenset[str] = frozenset({".doc", ".odt"})
+
+#: Минимальный объём текста (в символах) после конвертации legacy-документа.
+#: LibreOffice без ошибки превращает битый или чужой .doc/.odt в пустой .docx,
+#: и без этого порога проверка завершалась бы «успешно» с нулевыми находками.
+#: Порог заведомо ниже любой настоящей работы, но выше пустого документа.
+CONVERTED_TEXT_MIN_CHARS = 200
+
+#: Минимальная доля «осмысленных» символов (букв и цифр) среди непустых
+#: символов текста после конвертации legacy-документа. LibreOffice иногда
+#: «конвертирует» битый .doc в текст из сырых байтов (например,
+#: «ÐÏ#à¡±#á…»): по длине такой текст проходит порог выше, но букв и цифр
+#: в нём почти нет. Настоящий документ состоит из них в основном.
+CONVERTED_TEXT_MIN_LETTER_RATIO = 0.5
+
+#: Минимальная доля кириллицы и латиницы среди всех букв текста после
+#: конвертации legacy-документа. LibreOffice декодирует байты битого .doc в
+#: CJK-иероглифы: isalpha() считает их буквами, поэтому проверка доли букв и
+#: цифр такой текст пропускает, хотя для русской или английской работы это
+#: такой же мусор. Цифры и знаки в эту долю не входят: знаменатель — буквы.
+CONVERTED_TEXT_MIN_CYRILLIC_LATIN_RATIO = 0.5
 
 #: Какие файлы обязательны для каждого режима (ключи набора входных файлов).
 MODE_REQUIRED_FILES: Dict[str, Tuple[str, ...]] = {
@@ -210,6 +234,72 @@ def _resolve_request(
 # =====================================================================
 # Парсеры
 # =====================================================================
+
+def _is_cyrillic_or_latin(char: str) -> bool:
+    """Буква кириллицы (U+0400–U+04FF) или латиницы (включая диакритику)."""
+    code = ord(char)
+    return (
+        0x0400 <= code <= 0x04FF
+        or 0x0041 <= code <= 0x005A
+        or 0x0061 <= code <= 0x007A
+        or 0x00C0 <= code <= 0x024F
+    )
+
+
+def _converted_text_stats(document: ParsedDocument) -> Tuple[int, int, int, int]:
+    """Длина текста, число букв/цифр, число всех букв и букв кириллицы/латиницы."""
+    total = 0
+    meaningful = 0
+    letters = 0
+    native_letters = 0
+    for block in document.blocks:
+        if not isinstance(block, ParagraphBlock):
+            continue
+        text = (block.text_visible or "").strip()
+        total += len(text)
+        for char in text:
+            if char.isalpha():
+                letters += 1
+                if _is_cyrillic_or_latin(char):
+                    native_letters += 1
+            if char.isalpha() or char.isdigit():
+                meaningful += 1
+    return total, meaningful, letters, native_letters
+
+
+def _ensure_converted_document_has_text(
+    document: ParsedDocument, source_path: Path
+) -> None:
+    """Пустая или нечитаемая конвертация legacy-документа — сбой конвертации.
+
+    LibreOffice возвращает код 0 и создает пустой .docx, если исходный .doc/.odt
+    поврежден или не является документом Word. Иногда вместо пустого файла он
+    выдает текст из сырых байтов исходника: латинские буквы и решетки или
+    CJK-иероглифы. Проверка такого «документа» давала бы нулевые или случайные
+    находки и ложный статус completed, поэтому проверяем объём текста, долю в
+    нём букв и цифр, а также долю кириллицы и латиницы среди всех букв.
+    """
+    suffix = source_path.suffix.lower() or "файл"
+    total, meaningful, letters, native_letters = _converted_text_stats(document)
+    if total < CONVERTED_TEXT_MIN_CHARS:
+        raise DocumentConversionError(
+            "После конвертации в .docx документ не содержит текста: "
+            f"{suffix} повреждён или не является документом Word."
+        )
+    if meaningful / total < CONVERTED_TEXT_MIN_LETTER_RATIO:
+        raise DocumentConversionError(
+            "После конвертации в .docx документ содержит не текст, а набор "
+            f"случайных символов: {suffix} повреждён или не является "
+            "документом Word."
+        )
+    native_ratio = native_letters / letters if letters else 0.0
+    if native_ratio < CONVERTED_TEXT_MIN_CYRILLIC_LATIN_RATIO:
+        raise DocumentConversionError(
+            "После конвертации в .docx документ содержит текст не на языке "
+            f"работы (нет кириллицы или латиницы): {suffix} повреждён или не "
+            "является документом Word."
+        )
+
 
 def _parse_docx_modes(
     document_path: Path,
@@ -516,6 +606,16 @@ def parse_document(
         raise DocumentParsingError(
             f"Не удалось разобрать документ в режиме {resolved_mode}: {exc}"
         ) from exc
+
+    # Проверка нужна в обоих DOCX-режимах: в docx_pdf legacy-источник тоже
+    # конвертируется LibreOffice, и мусорная конвертация не должна дойти до
+    # сверки с PDF и ложного completed.
+    if (
+        document_path is not None
+        and resolved_mode in ("docx_only", "docx_pdf")
+        and document_path.suffix.lower() in LEGACY_SUFFIXES
+    ):
+        _ensure_converted_document_has_text(parsed, document_path)
 
     return _apply_mode_contract(parsed, resolved_mode, document_path, reference_pdf)
 

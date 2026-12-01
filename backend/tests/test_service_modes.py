@@ -29,6 +29,13 @@ BODY_XML = """
 <w:p><w:r><w:t>Первый абзац основного текста документа.</w:t></w:r></w:p>
 """
 
+#: Тело «сконвертированного» legacy-документа: сервис считает конвертацию пустой,
+#: если текста меньше 200 символов, поэтому для теста метаданных нужен абзац,
+#: сопоставимый с настоящей работой, а не одна строка-заглушка.
+CONVERTED_LEGACY_BODY_XML = BODY_XML + """
+<w:p><w:r><w:t>Актуальность темы исследования определяется требованиями к оформлению выпускных квалификационных работ, а также практикой автоматической проверки пояснительных записок в образовательных организациях высшего образования.</w:t></w:r></w:p>
+"""
+
 
 def _build_docx(builder: DocxPackageBuilder, name: str = "service_source.docx") -> Path:
     """Собирает минимальный валидный DOCX с заголовком и абзацем."""
@@ -300,7 +307,9 @@ def test_legacy_conversion_source_describes_original_file(
     """
     original = tmp_path / "legacy.doc"
     original.write_bytes(b"legacy-doc-original-bytes")
-    converted = DocxPackageBuilder(tmp_path).set_body(BODY_XML).build("legacy.docx")
+    converted = DocxPackageBuilder(tmp_path).set_body(CONVERTED_LEGACY_BODY_XML).build(
+        "legacy.docx"
+    )
     assert original.read_bytes() != converted.read_bytes()
 
     import parser.docx.converter as converter_module

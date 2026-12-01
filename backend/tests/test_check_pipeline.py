@@ -785,6 +785,88 @@ def test_docx_with_thesis_pdf_uses_docx_pdf_mode(
     assert _check_state(session_factory, check_id).parse_mode == "docx_pdf"
 
 
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_garbage_legacy_source_with_thesis_pdf_gets_conversion_error(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Мусорная конвертация legacy-источника в docx_pdf — conversion_error."""
+    _engine, session_factory = pipeline_db
+    reference = MANUAL_TEST_DIR / "3.pdf"
+    if not reference.is_file():
+        pytest.skip("нет файла backend/manual_test/3.pdf")
+    source = tmp_path / f"musor{suffix}"
+    source.write_bytes(_ole_garbage_bytes() if suffix == ".doc" else _empty_odt_bytes())
+    _install_legacy_conversion(monkeypatch, source, paragraphs=[_cjk_garbage_text()])
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(
+        session_factory, storage_dir, source, thesis_pdf_path=reference
+    )
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "conversion_error"
+    assert result.error_message == (
+        "Не удалось сконвертировать документ (.doc/.odt). "
+        "Пересохраните файл в .docx и загрузите снова."
+    )
+    assert result.parse_mode == "docx_pdf"
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed"
+    assert state.error_code == "conversion_error"
+    assert state.stage == "parse"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_real_legacy_document_with_thesis_pdf_completes(
+    pipeline_db, tmp_path: Path, monkeypatch
+) -> None:
+    """Настоящий 3.doc с PDF-эталоном проходит проверку в режиме docx_pdf."""
+    from parser.docx import converter as converter_module
+
+    source = MANUAL_TEST_DIR / "3.doc"
+    converted = MANUAL_TEST_DIR / "3.docx"
+    reference = MANUAL_TEST_DIR / "3.pdf"
+    if not (source.is_file() and converted.is_file() and reference.is_file()):
+        pytest.skip("нет файлов backend/manual_test/3.doc, 3.docx и 3.pdf")
+    work = tmp_path / "rabota.doc"
+    work.write_bytes(source.read_bytes())
+    donor = tmp_path / "rabota_converted.docx"
+    donor.write_bytes(converted.read_bytes())
+
+    def fake_convert(path, *args, **kwargs):
+        target = Path(path).with_suffix(".docx")
+        target.write_bytes(donor.read_bytes())
+        return converter_module.ConversionResult(
+            docx_path=target,
+            source_format=Path(path).suffix.lower().lstrip("."),
+            converted_via_lo=True,
+            tool="local:/usr/bin/soffice",
+            duration_ms=7,
+            lo_version="26.8.3.1",
+        )
+
+    monkeypatch.setattr(converter_module, "convert_to_docx", fake_convert)
+    _engine, session_factory = pipeline_db
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(
+        session_factory, storage_dir, work, thesis_pdf_path=reference
+    )
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed", result.error_message
+    assert result.parse_mode == "docx_pdf"
+    assert result.annotated_path == f"results/{check_id}/annotated.docx"
+    payload = json.loads(
+        (_results_dir(storage_dir, check_id) / "report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["coverage"]["parse_mode"] == "docx_pdf"
+
+
 def test_pdf_ignores_thesis_pdf(
     pipeline_db, tmp_path: Path
 ) -> None:
@@ -877,3 +959,290 @@ def test_legacy_document_is_annotated_from_converted_docx(
     assert result.status == "completed", result.error_message
     assert result.annotated_path == f"results/{check_id}/annotated.docx"
     assert (_results_dir(storage_dir, check_id) / "annotated.docx").is_file()
+
+
+def _ole_garbage_bytes() -> bytes:
+    """Битый .doc: OLE-заголовок и нули — загрузочный валидатор его пропускает."""
+    return bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 512
+
+
+def _empty_odt_bytes() -> bytes:
+    """Пустой, но валидный по сигнатуре .odt: zip с mimetype и пустым content.xml."""
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "mimetype",
+            "application/vnd.oasis.opendocument.text",
+            compress_type=zipfile.ZIP_STORED,
+        )
+        archive.writestr(
+            "content.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<office:document-content xmlns:office="urn:oasis:names:tc:'
+            'opendocument:xmlns:office:1.0"/>',
+        )
+    return buffer.getvalue()
+
+
+def _install_legacy_conversion(
+    monkeypatch, source: Path, paragraphs: list[str]
+) -> Path:
+    """Подменяет LibreOffice: пишет .docx с заданными абзацами и возвращает его.
+
+    Пустой список абзацев воспроизводит поведение LibreOffice на битом файле:
+    код возврата 0 и пустой .docx вместо ошибки конвертации.
+    """
+    from docx import Document
+    from parser.docx import converter as converter_module
+
+    converted = source.with_suffix(".docx")
+    document = Document()
+    for paragraph in paragraphs:
+        document.add_paragraph(paragraph)
+    document.save(converted)
+
+    def fake_convert(path, *args, **kwargs):
+        assert Path(path) == source
+        return converter_module.ConversionResult(
+            docx_path=converted,
+            source_format=source.suffix.lower().lstrip("."),
+            converted_via_lo=True,
+            tool="local:/usr/bin/soffice",
+            duration_ms=7,
+            lo_version="26.8.3.1",
+        )
+
+    monkeypatch.setattr(converter_module, "convert_to_docx", fake_convert)
+    return converted
+
+
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_empty_legacy_conversion_gets_conversion_error(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Пустая конвертация .doc/.odt — conversion_error, а не «успех» с нулями."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / f"pustaya{suffix}"
+    source.write_bytes(_ole_garbage_bytes() if suffix == ".doc" else _empty_odt_bytes())
+    if suffix == ".doc":
+        assert source.read_bytes().startswith(bytes.fromhex("d0cf11e0a1b11ae1"))
+    _install_legacy_conversion(monkeypatch, source, paragraphs=[])
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "conversion_error"
+    assert result.error_message == (
+        "Не удалось сконвертировать документ (.doc/.odt). "
+        "Пересохраните файл в .docx и загрузите снова."
+    )
+    assert result.parse_mode == "docx_only"
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed"
+    assert state.error_code == "conversion_error"
+    assert state.stage == "parse"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_converted_legacy_document_with_text_completes(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Порог текста не мешает обычному документу: конвертация с текстом проходит."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / f"rabota{suffix}"
+    source.write_bytes(_ole_garbage_bytes() if suffix == ".doc" else _empty_odt_bytes())
+    paragraphs = [
+        "Введение",
+        "Актуальность темы исследования определяется требованиями к оформлению "
+        "выпускных квалификационных работ и практикой проверки текстов.",
+        "Объектом исследования является процесс подготовки пояснительной записки, "
+        "а предметом — оформление её структурных элементов и списка источников.",
+        "Цель работы — разработать методику автоматической проверки оформления "
+        "документов и подтвердить её применимость на реальных работах.",
+        "Задачи исследования: изучить требования, реализовать проверки и оценить "
+        "точность найденных нарушений на подготовленном наборе документов.",
+    ]
+    converted = _install_legacy_conversion(monkeypatch, source, paragraphs=paragraphs)
+    assert converted.is_file()
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed", result.error_message
+    assert result.error_code is None
+    assert result.parse_mode == "docx_only"
+    assert result.annotated_path == f"results/{check_id}/annotated.docx"
+
+
+def test_empty_native_docx_is_not_conversion_error(tmp_path: Path) -> None:
+    """Нативный .docx без текста не считается сбоем конвертации."""
+    from docx import Document
+
+    import services.document_parsing as parsing
+
+    source = tmp_path / "pustoy.docx"
+    Document().save(source)
+    parsed = parsing.parse_document(source, mode="docx_only")
+
+    assert parsed.parse_mode == "docx_only"
+
+
+def _byte_garbage_text() -> str:
+    """Текст, который LibreOffice выдает за содержимое битого .doc.
+
+    Сырые байты OLE-заголовка и нулей попадают в .docx как символы: длина
+    превышает порог CONVERTED_TEXT_MIN_CHARS, но букв и цифр в них почти нет.
+    """
+    return "ÐÏ#à¡±#á" + "#" * 512
+
+
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_binary_garbage_legacy_conversion_gets_conversion_error(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Конвертация, вернувшая байтовый мусор, — conversion_error, а не «успех»."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / f"musor{suffix}"
+    source.write_bytes(_ole_garbage_bytes() if suffix == ".doc" else _empty_odt_bytes())
+    _install_legacy_conversion(monkeypatch, source, paragraphs=[_byte_garbage_text()])
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "conversion_error"
+    assert result.error_message == (
+        "Не удалось сконвертировать документ (.doc/.odt). "
+        "Пересохраните файл в .docx и загрузите снова."
+    )
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed"
+    assert state.error_code == "conversion_error"
+    assert state.stage == "parse"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def _cjk_garbage_text() -> str:
+    """Текст, который LibreOffice выдает за содержимое битого .doc из байтов «garbage».
+
+    Байты декодируются в CJK-иероглифы (U+6761, U+7262, …): isalpha() считает
+    их буквами, поэтому проверка доли букв и цифр такой текст проходит, а вот
+    кириллицы и латиницы в нём нет. Длина — как у реальной конвертации
+    (1054 символа на b"garbage" * 300), но в тесте достаточно 280.
+    """
+    return "\u6761\u7262\u6167\u6567\u6172\u6261\u6765" * 40
+
+
+@pytest.mark.parametrize("suffix", [".doc", ".odt"])
+def test_cjk_garbage_legacy_conversion_gets_conversion_error(
+    pipeline_db, tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    """Конвертация в иероглифы — conversion_error, а не «успех» с CJK-текстом."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / f"ieroglify{suffix}"
+    source.write_bytes(_ole_garbage_bytes() if suffix == ".doc" else _empty_odt_bytes())
+    _install_legacy_conversion(monkeypatch, source, paragraphs=[_cjk_garbage_text()])
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "failed"
+    assert result.error_code == "conversion_error"
+    assert result.error_message == (
+        "Не удалось сконвертировать документ (.doc/.odt). "
+        "Пересохраните файл в .docx и загрузите снова."
+    )
+    assert result.parse_mode == "docx_only"
+    state = _check_state(session_factory, check_id)
+    assert state.status == "failed"
+    assert state.error_code == "conversion_error"
+    assert state.stage == "parse"
+    assert _findings(session_factory, check_id) == []
+    _assert_no_artifacts(storage_dir, check_id)
+
+
+def test_real_legacy_document_converted_by_lo_is_not_rejected(
+    monkeypatch,
+) -> None:
+    """Настоящий 3.doc после конвертации — русский текст, проверка проходит."""
+    from parser.docx import converter as converter_module
+
+    import services.document_parsing as parsing
+
+    source = MANUAL_TEST_DIR / "3.doc"
+    converted = MANUAL_TEST_DIR / "3.docx"
+    if not source.is_file() or not converted.is_file():
+        pytest.skip("нет файлов backend/manual_test/3.doc и 3.docx")
+
+    def fake_convert(path, *args, **kwargs):
+        assert Path(path) == source
+        return converter_module.ConversionResult(
+            docx_path=converted,
+            source_format="doc",
+            converted_via_lo=True,
+            tool="local:/usr/bin/soffice",
+            duration_ms=7,
+            lo_version="26.8.3.1",
+        )
+
+    monkeypatch.setattr(converter_module, "convert_to_docx", fake_convert)
+
+    parsed = parsing.parse_document(source, mode="docx_only")
+
+    assert parsed.parse_mode == "docx_only"
+
+
+def test_legacy_conversion_with_symbols_still_completes(
+    pipeline_db, tmp_path: Path, monkeypatch
+) -> None:
+    """Формулы и служебные символы не мешают: букв и цифр всё равно большинство."""
+    _engine, session_factory = pipeline_db
+    source = tmp_path / "formuly.doc"
+    source.write_bytes(_ole_garbage_bytes())
+    paragraphs = [
+        "Расчёт показателей",
+        "Сила давления вычисляется по формуле P = F ÷ S, где F — сила, "
+        "а S — площадь поверхности; результат сравнивается с нормативом.",
+        "Погрешность оценивается как δ = (x − x₀) ÷ x₀ × 100 %, "
+        "допустимое отклонение не должно превышать пяти процентов.",
+        "Вывод: при корректных исходных данных расчёт даёт устойчивый "
+        "результат, который воспроизводится на контрольных примерах.",
+    ]
+    _install_legacy_conversion(monkeypatch, source, paragraphs=paragraphs)
+    storage_dir = tmp_path / "storage"
+    check_id = _new_check(session_factory, storage_dir, source)
+
+    result = run_check(check_id, session_factory, storage_dir)
+
+    assert result.status == "completed", result.error_message
+    assert result.parse_mode == "docx_only"
+    assert result.annotated_path == f"results/{check_id}/annotated.docx"
+
+
+def test_native_docx_with_symbol_heavy_text_is_not_conversion_error(
+    tmp_path: Path,
+) -> None:
+    """Проверка доли букв и цифр не применяется к нативному .docx."""
+    from docx import Document
+
+    import services.document_parsing as parsing
+
+    source = tmp_path / "simvoly.docx"
+    document = Document()
+    document.add_paragraph(_byte_garbage_text())
+    document.save(source)
+
+    parsed = parsing.parse_document(source, mode="docx_only")
+
+    assert parsed.parse_mode == "docx_only"
