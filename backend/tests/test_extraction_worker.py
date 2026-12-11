@@ -16,11 +16,14 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timezone
+import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 
@@ -31,9 +34,18 @@ from app.extraction_jobs import mark_extraction_failure, run_extraction_job
 from app.jobs import dispose_engines
 from app.migrations import apply_migrations
 from app.models import ExtractionJob
-from app.statuses import STATUS_COMPLETED, STATUS_FAILED, STATUS_QUEUED
+from app.statuses import (
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_PROCESSING,
+    STATUS_QUEUED,
+)
 from extraction import ml_adapter
-from extraction.errors import ExtractionUnavailableError
+from extraction.errors import (
+    ExtractionTimeoutError,
+    ExtractionUnavailableError,
+    GuidelineNotRecognizedError,
+)
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
@@ -116,8 +128,6 @@ def _write_docx(path: Path, paragraphs: list[str]) -> Path:
 
 def _create_job(database_url: str, source_path: Path, *, model: str | None = None) -> str:
     """Создаёт строку ``extraction_job`` в статусе ``queued``, как это делает API."""
-    from uuid import uuid4
-
     extraction_id = str(uuid4())
     engine = _engine(database_url)
     factory = create_session_factory(engine)
@@ -164,12 +174,64 @@ def _job_row(database_url: str, extraction_id: str) -> dict[str, Any]:
         engine.dispose()
 
 
+def _set_job(database_url: str, extraction_id: str, **values: Any) -> None:
+    """Меняет состояние строки напрямую, как это сделал бы другой воркер."""
+    engine = _engine(database_url)
+    factory = create_session_factory(engine)
+    try:
+        with factory.begin() as session:
+            session.execute(
+                update(ExtractionJob)
+                .where(ExtractionJob.id == extraction_id)
+                .values(**values)
+            )
+    finally:
+        engine.dispose()
+
+
 class _FakeJob:
     """Минимальный объект RQ-задания для колбэка ``on_failure``."""
 
-    def __init__(self, extraction_id: str) -> None:
+    def __init__(self, extraction_id: str, *, attempt: int | None = None) -> None:
         self.args = [extraction_id]
         self.id = extraction_id
+        self.meta = {} if attempt is None else {"extraction_attempt": attempt}
+
+
+def test_lost_ownership_stops_worker(
+    database_url: str,
+    worker_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Потеря fencing-токена на этапе останавливает воркер до записи результата."""
+    from extraction import runner
+
+    source = _write_docx(worker_env / "guidelines.docx", ["Заглушка методички"])
+    extraction_id = _create_job(database_url, source)
+
+    def parse_and_lose(path: Path) -> str:
+        # Пока старый воркер разбирал файл, строку забрала новая попытка.
+        _set_job(
+            database_url,
+            extraction_id,
+            attempts=2,
+            status=STATUS_PROCESSING,
+            stage=runner.STAGE_PARSE,
+        )
+        return "1. Шрифт Times New Roman, 14 пт"
+
+    def extract_should_not_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("извлечение не должно идти без владения заданием")
+
+    monkeypatch.setattr(runner, "parse_guidelines", parse_and_lose)
+    monkeypatch.setattr(runner, "extract_rules", extract_should_not_run)
+
+    assert run_extraction_job(extraction_id) == ""
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_PROCESSING
+    assert row["attempts"] == 2
+    assert row["result_path"] is None
+    assert not (worker_env / "extractions" / extraction_id / "result.json").exists()
 
 
 def test_fake_extraction_completes(database_url: str, worker_env: Path) -> None:
@@ -256,8 +318,94 @@ def test_unavailable_ml_marks_failed(
     assert row["stage"] == "extract"
 
 
-def test_timeout_callback_marks_failed(database_url: str, worker_env: Path) -> None:
-    """Колбэк таймаута RQ закрывает извлечение кодом timeout."""
+def test_timeout_callback_marks_processing_attempt_failed(
+    database_url: str, worker_env: Path
+) -> None:
+    """Колбэк таймаута RQ закрывает свою попытку извлечения кодом timeout."""
+    from rq.timeouts import JobTimeoutException
+
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=2,
+        stage="extract",
+        started_at=datetime.now(timezone.utc),
+    )
+
+    mark_extraction_failure(
+        _FakeJob(extraction_id, attempt=2),
+        None,
+        JobTimeoutException,
+        JobTimeoutException("превышен таймаут"),
+    )
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_FAILED
+    assert row["attempts"] == 2
+    assert row["error_code"] == "timeout"
+    assert "слишком много времени" in (row["error_message"] or "")
+
+
+def test_late_timeout_callback_keeps_completed(
+    database_url: str, worker_env: Path
+) -> None:
+    """Поздний колбэк упавшей попытки не перезаписывает completed."""
+    from rq.timeouts import JobTimeoutException
+
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    assert run_extraction_job(extraction_id) != ""
+
+    mark_extraction_failure(
+        _FakeJob(extraction_id, attempt=1),
+        None,
+        JobTimeoutException,
+        JobTimeoutException("превышен таймаут"),
+    )
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_COMPLETED
+    assert row["error_code"] is None
+    assert row["rules_count"] == 1
+
+
+def test_timeout_callback_ignores_other_attempt(
+    database_url: str, worker_env: Path
+) -> None:
+    """Колбэк старой попытки не трогает строку, которую уже забрала новая."""
+    from rq.timeouts import JobTimeoutException
+
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=2,
+        stage="extract",
+        started_at=datetime.now(timezone.utc),
+    )
+
+    mark_extraction_failure(
+        _FakeJob(extraction_id, attempt=1),
+        None,
+        JobTimeoutException,
+        JobTimeoutException("превышен таймаут"),
+    )
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_PROCESSING
+    assert row["attempts"] == 2
+    assert row["error_code"] is None
+
+
+def test_timeout_callback_without_attempt_is_noop(
+    database_url: str, worker_env: Path
+) -> None:
+    """Без fencing-токена колбэк не меняет статус (например, задание ещё queued)."""
     from rq.timeouts import JobTimeoutException
 
     source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
@@ -271,9 +419,157 @@ def test_timeout_callback_marks_failed(database_url: str, worker_env: Path) -> N
     )
 
     row = _job_row(database_url, extraction_id)
-    assert row["status"] == STATUS_FAILED
-    assert row["error_code"] == "timeout"
-    assert "слишком много времени" in (row["error_message"] or "")
+    assert row["status"] == STATUS_QUEUED
+    assert row["error_code"] is None
+
+
+def test_completed_extraction_is_not_rerun(
+    database_url: str, worker_env: Path
+) -> None:
+    """Повторный запуск completed-задания — no-op, извлечение не стартует заново."""
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+
+    assert run_extraction_job(extraction_id) != ""
+    before = _job_row(database_url, extraction_id)
+
+    assert run_extraction_job(extraction_id) == ""
+
+    after = _job_row(database_url, extraction_id)
+    assert after == before
+    assert after["status"] == STATUS_COMPLETED
+    assert after["attempts"] == 1
+
+
+def test_fresh_processing_is_not_stolen(
+    database_url: str, worker_env: Path
+) -> None:
+    """Свежий processing работает другой воркер — повторный запуск не отбирает строку."""
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc),
+    )
+
+    assert run_extraction_job(extraction_id) == ""
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_PROCESSING
+    assert row["attempts"] == 1
+    assert row["stage"] == "extract"
+
+
+def test_stale_processing_is_reclaimed(
+    database_url: str, worker_env: Path
+) -> None:
+    """Зависший processing старше EXTRACTION_TIMEOUT перехватывается новой попыткой."""
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc) - timedelta(hours=4),
+    )
+
+    assert run_extraction_job(extraction_id) != ""
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_COMPLETED
+    assert row["attempts"] == 2
+    assert row["rules_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_code"),
+    [
+        (ConnectionResetError("соединение сброшено"), "extraction_unavailable"),
+        (urllib.error.URLError("connection refused"), "extraction_unavailable"),
+        (OSError("сеть недоступна"), "extraction_unavailable"),
+        (TimeoutError("timed out"), "timeout"),
+        (ValueError("invalid JSON: model http"), "guideline_not_recognized"),
+        (json.JSONDecodeError("ожидался JSON", "{", 0), "guideline_not_recognized"),
+        (RuntimeError("неизвестный сбой ML"), "internal_error"),
+    ],
+)
+def test_ml_failure_classification_by_type(
+    exc: BaseException, expected_code: str
+) -> None:
+    """Код ошибки определяется типом исключения, а не словами «model»/«http»."""
+    classified = ml_adapter.classify_ml_failure(exc)
+    assert classified.error_code == expected_code
+    expected_message = (
+        ExtractionTimeoutError().error_message
+        if expected_code == "timeout"
+        else error_message(expected_code)
+    )
+    assert classified.error_message == expected_message
+
+
+def test_ml_failure_classification_keeps_typed_errors() -> None:
+    """Уже классифицированные ошибки не переупаковываются."""
+    original = ExtractionUnavailableError("Ollama недоступна")
+    assert ml_adapter.classify_ml_failure(original) is original
+
+    timeout = ExtractionTimeoutError("долго")
+    assert ml_adapter.classify_ml_failure(timeout) is timeout
+
+    unrecognized = GuidelineNotRecognizedError("нет правил")
+    assert ml_adapter.classify_ml_failure(unrecognized) is unrecognized
+
+
+def test_rq_timeout_is_classified_as_timeout() -> None:
+    """JobTimeoutException RQ превращается в код timeout, а не internal_error."""
+    from rq.timeouts import JobTimeoutException
+
+    classified = ml_adapter.classify_ml_failure(JobTimeoutException("job_timeout"))
+    assert classified.error_code == "timeout"
+
+
+def test_enqueue_extraction_keeps_job_id_and_requeues_failed() -> None:
+    """RQ job_id = extraction_id; после failed повторная постановка создаёт новое задание."""
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    from app.rq_queue import enqueue_extraction
+
+    redis_url = os.environ.get("REDIS_TEST_URL")
+    if not redis_url:
+        pytest.skip("Для проверки RQ задайте REDIS_TEST_URL (например, redis://localhost:6379/15)")
+    connection = Redis.from_url(redis_url, socket_connect_timeout=1.0)
+    try:
+        connection.ping()
+    except Exception as exc:  # pragma: no cover - зависит от окружения
+        connection.close()
+        pytest.skip(f"Redis недоступен по REDIS_TEST_URL: {exc}")
+
+    queue = Queue(f"extractions-test-{uuid4().hex[:8]}", connection=connection)
+    extraction_id = str(uuid4())
+    try:
+        first = enqueue_extraction(extraction_id, queue=queue)
+        assert first.id == extraction_id
+        assert queue.count == 1
+
+        same = enqueue_extraction(extraction_id, queue=queue)
+        assert same.id == extraction_id
+        assert queue.count == 1
+
+        first.set_status(JobStatus.FAILED)
+        replayed = enqueue_extraction(extraction_id, queue=queue)
+        assert replayed.id == extraction_id
+        assert queue.count == 1
+        assert replayed.get_status() == JobStatus.QUEUED
+    finally:
+        queue.delete(delete_jobs=True)
+        connection.close()
 
 
 def test_parse_guidelines_requires_text(worker_env: Path) -> None:

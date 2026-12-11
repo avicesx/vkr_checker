@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import (
+    ExtractionError,
     ExtractionTimeoutError,
     ExtractionUnavailableError,
     GuidelineNotRecognizedError,
@@ -57,17 +58,6 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 #: Строка методички, похожая на требование: «1. …», «- …», «• …».
 _RULE_LINE_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+(?P<text>\S.*?)\s*$")
-
-#: Признаки недоступности Ollama в строке ошибки чанка.
-_UNAVAILABLE_MARKERS = (
-    "ollama",
-    "недоступ",
-    "соедин",
-    "connection",
-    "http",
-    "refused",
-    "model",
-)
 
 #: Кэш динамического класса клиента (ML-каталог грузится лениво, один раз).
 _CLIENT_CLASSES: dict[str, type] = {}
@@ -134,6 +124,45 @@ def _request_timeout() -> float:
     return value if value > 0 else 300.0
 
 
+def _is_rq_timeout(exc: BaseException) -> bool:
+    """Является ли исключение таймаутом RQ (``job_timeout``)."""
+    try:
+        from rq.timeouts import JobTimeoutException
+    except Exception:  # pragma: no cover - rq обязателен для воркера
+        return False
+    return isinstance(exc, JobTimeoutException)
+
+
+def classify_ml_failure(exc: BaseException) -> ExtractionError:
+    """Переводит исключение ML-конвейера в ошибку извлечения по его типу.
+
+    Классификация намеренно опирается только на типы: текст исключения может
+    содержать слова «model» или «http» и в ошибке валидации JSON, поэтому
+    эвристики по подстрокам давали неверный код ``extraction_unavailable``.
+
+    * :class:`ExtractionError` возвращается как есть;
+    * таймаут RQ и :class:`TimeoutError` → ``timeout``;
+    * :class:`ConnectionError`, :class:`urllib.error.URLError`, :class:`OSError`
+      (сеть, отказ соединения, недоступный сокет) → ``extraction_unavailable``;
+    * :class:`ValueError` (включая ошибки JSON и pydantic) → ответ модели не
+      соответствует схеме → ``guideline_not_recognized``;
+    * всё остальное — непредвиденный сбой конвейера (``internal_error``).
+    """
+    if isinstance(exc, ExtractionError):
+        return exc
+    if _is_rq_timeout(exc) or isinstance(exc, TimeoutError):
+        return ExtractionTimeoutError(f"Извлечение прервано по таймауту: {exc}")
+    if isinstance(exc, (ConnectionError, urllib.error.URLError, OSError)):
+        return ExtractionUnavailableError(
+            f"Сбой соединения с сервисом извлечения: {exc}"
+        )
+    if isinstance(exc, ValueError):
+        return GuidelineNotRecognizedError(
+            f"Ответ модели не соответствует схеме правил: {exc}"
+        )
+    return ExtractionError(f"ML-конвейер завершился ошибкой: {exc}")
+
+
 def validate_ruleset(ruleset: dict[str, Any]) -> dict[str, Any]:
     """Проверяет набор правил моделью ML и возвращает сериализуемый словарь.
 
@@ -143,7 +172,7 @@ def validate_ruleset(ruleset: dict[str, Any]) -> dict[str, Any]:
     contract_models = import_ml("contract_models")
     try:
         validated = contract_models.validate_ruleset(ruleset)
-    except Exception as exc:  # pydantic.ValidationError и родственные
+    except ValueError as exc:  # pydantic.ValidationError — наследник ValueError
         raise GuidelineNotRecognizedError(
             f"Набор правил не прошёл проверку контракта: {exc}"
         ) from exc
@@ -185,54 +214,21 @@ def _extract_with_ml(text: str, *, model: str, base_url: str) -> dict[str, Any]:
         )
         try:
             result = extractor.parse(str(source))
-        except ExtractionTimeoutError:
+        except ExtractionError:
             raise
-        except ExtractionUnavailableError:
-            raise
-        except ValueError as exc:  # пустой текст / неподдерживаемый формат
-            raise GuidelineNotRecognizedError(f"ML не разобрал методичку: {exc}") from exc
-        except Exception as exc:  # непредвиденный сбой ML — это не «нет правил»
-            raise GuidelineNotRecognizedError(
-                f"ML-конвейер завершился ошибкой: {exc}"
-            ) from exc
+        except Exception as exc:  # тип определяет код ошибки, а не текст
+            raise classify_ml_failure(exc) from exc
 
     if not isinstance(result, dict):
         raise GuidelineNotRecognizedError("ML вернул результат неизвестного формата")
     ruleset = result.get("ruleset")
     if not isinstance(ruleset, dict) or not ruleset.get("rules"):
         extraction = result.get("extraction") or {}
-        failed_chunks = extraction.get("failed_chunks") or []
-        _raise_for_failed_chunks(failed_chunks)
         raise GuidelineNotRecognizedError(
             "Модель не нашла ни одного правила в методичке "
             f"(чанков: {extraction.get('chunks_count', '?')})"
         )
     return result
-
-
-def _raise_for_failed_chunks(failed_chunks: list[dict[str, Any]]) -> None:
-    """Отличает недоступность Ollama и таймаут от «правил не нашлось».
-
-    ML-клиент не бросает исключение на сбой чанка, а складывает текст ошибки в
-    ``failed_chunks``. Если не отработал ни один чанк и причина — сеть или
-    таймаут, пользователю полезнее код ``extraction_unavailable``/``timeout``,
-    чем «методичка не распознана».
-    """
-    errors = [
-        str(item.get("error") or "")
-        for item in failed_chunks
-        if isinstance(item, dict) and item.get("error")
-    ]
-    if not errors:
-        return
-    lowered = " ".join(errors).lower()
-    if "timeout" in lowered or "не получен за" in lowered or "timed out" in lowered:
-        raise ExtractionTimeoutError(f"Ollama не ответила вовремя: {errors[0]}")
-    if all(
-        any(marker in error.lower() for marker in _UNAVAILABLE_MARKERS)
-        for error in errors
-    ):
-        raise ExtractionUnavailableError(f"Ollama недоступна: {errors[0]}")
 
 
 class _OllamaClientMixin:

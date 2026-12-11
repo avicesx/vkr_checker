@@ -13,17 +13,24 @@
 :mod:`extraction.runner`; здесь — смена стадии, номер попытки, длительности
 этапов в логах и запись ``result.json``. Повторов у извлечения нет: оно
 дорогое, а повтор оформляется новым POST (см. ``app.rq_queue``).
+
+Каждый запуск сначала атомарно захватывает строку (:func:`start_extraction_attempt`)
+и получает fencing-токен ``attempts``: ``completed`` не перезапускается, свежий
+``processing`` не отбирается, а зависшая попытка старше ``EXTRACTION_TIMEOUT``
+перехватывается. Все дальнейшие записи (стадии, ``completed``, ``failed`` и
+колбэк таймаута) сверяют токен, поэтому поздний исполнитель не может
+перезаписать чужой результат.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 
 from api.extraction_store import ExtractionStore
 from app import statuses
@@ -31,6 +38,7 @@ from app.errors import DEFAULT_ERROR_CODE, error_message
 from app.jobs import get_session_factory, storage_root
 from app.logging_config import structured_extra
 from app.models.extraction_job import ExtractionJob
+from app.rq_queue import extraction_timeout
 from extraction import runner
 from extraction.errors import (
     EXTRACTION_TIMEOUT_MESSAGE,
@@ -55,16 +63,86 @@ def _load_job(factory: Any, extraction_id: str) -> ExtractionJob | None:
         )
 
 
-def _update_job(factory: Any, extraction_id: str, **values: Any) -> bool:
-    """Обновляет строку извлечения; ``False`` — строки уже нет."""
+def _update_job(
+    factory: Any,
+    extraction_id: str,
+    *,
+    expected_attempts: int | None = None,
+    expected_status: str | None = None,
+    **values: Any,
+) -> bool:
+    """Обновляет строку извлечения и сообщает, применилось ли изменение.
+
+    ``expected_attempts`` — fencing-токен: UPDATE проходит, только если в
+    строке всё ещё записана та же попытка. ``expected_status`` дополнительно
+    требует текущий статус (например, ``processing`` для терминальной ошибки).
+    ``False`` означает, что строки нет или её уже забрала другая попытка.
+    """
+    statement = update(ExtractionJob).where(ExtractionJob.id == extraction_id)
+    if expected_attempts is not None:
+        statement = statement.where(
+            func.coalesce(ExtractionJob.attempts, 0) == expected_attempts
+        )
+    if expected_status is not None:
+        statement = statement.where(ExtractionJob.status == expected_status)
     with factory.begin() as session:
         result = session.execute(
-            update(ExtractionJob)
-            .where(ExtractionJob.id == extraction_id)
-            .values(**values)
-            .execution_options(synchronize_session=False)
+            statement.values(**values).execution_options(synchronize_session=False)
         )
         return result.rowcount > 0
+
+
+def _stale_before(timeout: float) -> datetime:
+    """Граница, раньше которой ``processing`` считается зависшей."""
+    return _now() - timedelta(seconds=float(timeout))
+
+
+def start_extraction_attempt(
+    factory: Any,
+    extraction_id: str,
+    *,
+    timeout: float | None = None,
+) -> int | None:
+    """Атомарно захватывает извлечение и возвращает fencing-токен ``attempts``.
+
+    Захват разрешён для ``queued``/``failed`` и для ``processing``, зависшей
+    дольше ``timeout`` (RQ мог убить воркер по ``job_timeout``, не записав
+    ошибку). ``completed`` не перезапускается, а свежий ``processing`` не
+    отбирается у работающего воркера.
+
+    ``None`` — задание уже выполняется или завершено: вызывающий код должен
+    завершиться no-op, не трогая строку.
+    """
+    resolved_timeout = extraction_timeout() if timeout is None else float(timeout)
+    if resolved_timeout <= 0:
+        raise ValueError("timeout должен быть положительным")
+    runnable = or_(
+        ExtractionJob.status.in_(
+            (statuses.STATUS_QUEUED, statuses.STATUS_FAILED)
+        ),
+        and_(
+            ExtractionJob.status == statuses.STATUS_PROCESSING,
+            ExtractionJob.started_at.is_not(None),
+            ExtractionJob.started_at < _stale_before(resolved_timeout),
+        ),
+    )
+    statement = (
+        update(ExtractionJob)
+        .where(ExtractionJob.id == extraction_id, runnable)
+        .values(
+            status=statuses.STATUS_PROCESSING,
+            stage=runner.STAGE_PARSE,
+            started_at=_now(),
+            attempts=func.coalesce(ExtractionJob.attempts, 0) + 1,
+            finished_at=None,
+            error_code=None,
+            error_message=None,
+        )
+        .returning(ExtractionJob.attempts)
+        .execution_options(synchronize_session=False)
+    )
+    with factory.begin() as session:
+        return session.execute(statement).scalar_one_or_none()
 
 
 def _relative_result_path(store: ExtractionStore, result_path: Path) -> str:
@@ -79,20 +157,42 @@ def _fail(
     factory: Any,
     extraction_id: str,
     *,
+    attempt: int,
     error_code: str,
     error_message_text: str,
     stage: str | None,
-) -> None:
-    """Переводит извлечение в терминальный ``failed`` с понятным текстом."""
-    _update_job(
+) -> bool:
+    """Переводит извлечение в терминальный ``failed`` с понятным текстом.
+
+    Запись фехтуется попыткой и статусом ``processing``: поздняя ошибка
+    устаревшего исполнителя не может переписать чужой результат.
+    """
+    closed = _update_job(
         factory,
         extraction_id,
+        expected_attempts=attempt,
+        expected_status=statuses.STATUS_PROCESSING,
         status=statuses.STATUS_FAILED,
         stage=stage,
         finished_at=_now(),
         error_code=error_code[:64],
         error_message=error_message_text,
     )
+    if not closed:
+        LOGGER.warning(
+            "Извлечение %s: ошибка %s устаревшей попытки %s не записана",
+            extraction_id,
+            error_code,
+            attempt,
+            extra=structured_extra(
+                extraction_id=extraction_id,
+                stage=stage,
+                status=statuses.STATUS_FAILED,
+                error_code=error_code,
+                attempts=attempt,
+            ),
+        )
+        return False
     LOGGER.error(
         "Извлечение %s завершилось ошибкой %s",
         extraction_id,
@@ -104,6 +204,44 @@ def _fail(
             error_code=error_code,
         ),
     )
+    return True
+
+
+def _remember_attempt(attempt: int) -> None:
+    """Кладёт номер попытки в ``job.meta``, чтобы колбэк таймаута мог фехтовать.
+
+    Вне RQ-воркера (тесты, ручной вызов) текущего задания нет — это штатная
+    ситуация, поэтому ошибки метаданных только логируются.
+    """
+    try:
+        from rq import get_current_job
+
+        job = get_current_job()
+    except Exception:  # pragma: no cover - rq без воркера
+        return
+    if job is None:
+        return
+    try:
+        job.meta["extraction_attempt"] = int(attempt)
+        job.save_meta()
+    except Exception:  # pragma: no cover - защита от сбоев Redis
+        LOGGER.warning(
+            "Извлечение: не удалось сохранить номер попытки %s в job.meta",
+            attempt,
+            exc_info=True,
+        )
+
+
+def _attempt_from_job(job: Any) -> int | None:
+    """Номер попытки из ``job.meta`` (ставит :func:`_remember_attempt`)."""
+    meta = getattr(job, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    value = meta.get("extraction_attempt")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_job_timeout(exc: BaseException) -> bool:
@@ -113,6 +251,22 @@ def _is_job_timeout(exc: BaseException) -> bool:
     except Exception:  # pragma: no cover - rq обязателен для воркера
         return False
     return isinstance(exc, JobTimeoutException)
+
+
+def _lost_ownership(extraction_id: str, attempts: int, stage: str) -> None:
+    """Логирует, что попытка потеряла право писать в строку, и просит выйти."""
+    LOGGER.warning(
+        "Извлечение %s: попытка %s больше не владеет заданием на этапе %s — остановка",
+        extraction_id,
+        attempts,
+        stage,
+        extra=structured_extra(
+            extraction_id=extraction_id,
+            stage=stage,
+            status=statuses.STATUS_PROCESSING,
+            attempts=attempts,
+        ),
+    )
 
 
 def run_extraction_job(extraction_id: str) -> str:
@@ -133,17 +287,19 @@ def run_extraction_job(extraction_id: str) -> str:
         return ""
 
     source_path = Path(job.source_path)
-    attempts = (job.attempts or 0) + 1
-    _update_job(
-        factory,
-        extraction_id,
-        status=statuses.STATUS_PROCESSING,
-        stage=runner.STAGE_PARSE,
-        started_at=_now(),
-        attempts=attempts,
-        error_code=None,
-        error_message=None,
-    )
+    attempts = start_extraction_attempt(factory, extraction_id)
+    if attempts is None:
+        LOGGER.warning(
+            "Извлечение %s: задание уже выполняется или завершено — запуск пропущен",
+            extraction_id,
+            extra=structured_extra(
+                extraction_id=extraction_id,
+                status=job.status,
+                attempts=job.attempts,
+            ),
+        )
+        return ""
+    _remember_attempt(attempts)
     LOGGER.info(
         "Извлечение %s: старт (попытка %s, модель %s, файл %s)",
         extraction_id,
@@ -176,7 +332,11 @@ def run_extraction_job(extraction_id: str) -> str:
 
         stage = runner.STAGE_EXTRACT
         stage_started_at = time.monotonic()
-        _update_job(factory, extraction_id, stage=stage)
+        if not _update_job(
+            factory, extraction_id, expected_attempts=attempts, stage=stage
+        ):
+            _lost_ownership(extraction_id, attempts, stage)
+            return ""
         model = job.model or extraction_model()
         base_url = ollama_base_url()
         result = runner.extract_rules(text, model=model, base_url=base_url)
@@ -194,7 +354,11 @@ def run_extraction_job(extraction_id: str) -> str:
 
         stage = runner.STAGE_VALIDATE
         stage_started_at = time.monotonic()
-        _update_job(factory, extraction_id, stage=stage)
+        if not _update_job(
+            factory, extraction_id, expected_attempts=attempts, stage=stage
+        ):
+            _lost_ownership(extraction_id, attempts, stage)
+            return ""
         ruleset = runner.validate_ruleset(result.get("ruleset"))
         total_rules = runner.rules_count(ruleset)
         LOGGER.info(
@@ -212,7 +376,11 @@ def run_extraction_job(extraction_id: str) -> str:
 
         stage = runner.STAGE_SAVE
         stage_started_at = time.monotonic()
-        _update_job(factory, extraction_id, stage=stage)
+        if not _update_job(
+            factory, extraction_id, expected_attempts=attempts, stage=stage
+        ):
+            _lost_ownership(extraction_id, attempts, stage)
+            return ""
         result_path = store.result_path_for(extraction_id)
         extraction_meta = dict(result.get("extraction") or {})
         extraction_meta.update(
@@ -229,9 +397,10 @@ def run_extraction_job(extraction_id: str) -> str:
         )
 
         duration = time.monotonic() - started_at
-        _update_job(
+        completed = _update_job(
             factory,
             extraction_id,
+            expected_attempts=attempts,
             status=statuses.STATUS_COMPLETED,
             stage=None,
             finished_at=_now(),
@@ -241,6 +410,19 @@ def run_extraction_job(extraction_id: str) -> str:
             error_code=None,
             error_message=None,
         )
+        if not completed:
+            LOGGER.warning(
+                "Извлечение %s: результат попытки %s устарел и не записан",
+                extraction_id,
+                attempts,
+                extra=structured_extra(
+                    extraction_id=extraction_id,
+                    stage=runner.STAGE_SAVE,
+                    status=statuses.STATUS_COMPLETED,
+                    attempts=attempts,
+                ),
+            )
+            return ""
         LOGGER.info(
             "Извлечение %s завершено: правил %s за %.1f с, файл %s",
             extraction_id,
@@ -273,6 +455,7 @@ def run_extraction_job(extraction_id: str) -> str:
         _fail(
             factory,
             extraction_id,
+            attempt=attempts,
             error_code=exc.error_code,
             error_message_text=exc.error_message,
             stage=stage,
@@ -296,11 +479,31 @@ def run_extraction_job(extraction_id: str) -> str:
         _fail(
             factory,
             extraction_id,
+            attempt=attempts,
             error_code=DEFAULT_ERROR_CODE,
             error_message_text=error_message(DEFAULT_ERROR_CODE),
             stage=stage,
         )
         raise
+
+
+def _refresh_job(job: Any) -> None:
+    """Перечитывает ``job.meta`` из Redis перед фехтованием колбэка.
+
+    Колбэк выполняется в родительском процессе воркера, который мог не видеть
+    метаданные, сохранённые дочерним процессом после ``enqueue``. Ошибки
+    обновления не критичны: без токена колбэк просто ничего не запишет.
+    """
+    refresh = getattr(job, "refresh", None)
+    if not callable(refresh):
+        return
+    try:
+        refresh()
+    except Exception:  # pragma: no cover - зависит от состояния Redis
+        LOGGER.debug(
+            "Не удалось перечитать job.meta для фехтования таймаута",
+            exc_info=True,
+        )
 
 
 def mark_extraction_failure(
@@ -309,6 +512,7 @@ def mark_extraction_failure(
     exc_type: type[BaseException] | None,
     exc_value: BaseException | None,
     traceback: Any = None,
+    attempt: int | None = None,
 ) -> None:
     """Колбэк RQ ``on_failure(job, connection, type, value, tb)`` для таймаута.
 
@@ -316,6 +520,12 @@ def mark_extraction_failure(
     этот колбэк знает, что причина — таймаут: воркер не успевает записать
     ошибку сам. Остальные исключения уже закрыл :func:`run_extraction_job`,
     поэтому здесь они пропускаются.
+
+    Запись фехтуется: терминальный ``failed`` ставится только если строка всё
+    ещё ``processing`` и её ``attempts`` совпадают с попыткой упавшего
+    задания. Поздний колбэк не может перезаписать ``completed``/``failed``
+    чужой попытки. Номер попытки берётся из аргумента или ``job.meta`` (его
+    сохраняет :func:`run_extraction_job`); без токена статус не меняется.
     """
     try:
         from rq.timeouts import JobTimeoutException
@@ -329,24 +539,41 @@ def mark_extraction_failure(
     )
     if not extraction_id:
         return
+    _refresh_job(job)
+    fenced_attempt = attempt if attempt is not None else _attempt_from_job(job)
+    if fenced_attempt is None:
+        LOGGER.warning(
+            "Извлечение %s: нет номера попытки, статус по таймауту не меняется",
+            extraction_id,
+            extra=structured_extra(
+                extraction_id=extraction_id,
+                status=statuses.STATUS_FAILED,
+                error_code=ExtractionTimeoutError.code,
+            ),
+        )
+        return
     try:
         factory = get_session_factory()
         closed = _update_job(
             factory,
             extraction_id,
+            expected_attempts=fenced_attempt,
+            expected_status=statuses.STATUS_PROCESSING,
             status=statuses.STATUS_FAILED,
             finished_at=_now(),
             error_code=ExtractionTimeoutError.code,
             error_message=EXTRACTION_TIMEOUT_MESSAGE,
         )
         LOGGER.warning(
-            "Извлечение %s закрыто по таймауту RQ (%s)",
+            "Извлечение %s: таймаут RQ попытки %s (%s)",
             extraction_id,
-            "строка обновлена" if closed else "строки уже нет",
+            fenced_attempt,
+            "строка закрыта" if closed else "попытка уже не актуальна",
             extra=structured_extra(
                 extraction_id=extraction_id,
                 status=statuses.STATUS_FAILED,
                 error_code=ExtractionTimeoutError.code,
+                attempts=fenced_attempt,
             ),
         )
     except Exception:  # noqa: BLE001 — колбэк не должен ронять воркер
