@@ -19,10 +19,12 @@ from typing import Any, Mapping
 #: Поля, которые добавляются в JSON, если код передал их через ``extra``.
 STRUCTURED_FIELDS = (
     "check_id",
+    "extraction_id",
     "stage",
     "duration",
     "status",
     "attempts",
+    "rules_count",
     "error_code",
     "timeout",
     "total_findings",

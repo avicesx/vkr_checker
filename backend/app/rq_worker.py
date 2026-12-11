@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     """CLI-поведение воркера; ``--help`` не требует Redis."""
     parser = argparse.ArgumentParser(
         prog="python -m app.rq_worker",
-        description="RQ-воркер фоновых проверок ВКР (очередь checks в Redis).",
+        description="RQ-воркер фоновых задач (очереди checks и extractions в Redis).",
         epilog=(
             "Пример: REDIS_URL=redis://localhost:6379/0 python -m app.rq_worker\n"
             "Обработать очередь и выйти: python -m app.rq_worker --burst"

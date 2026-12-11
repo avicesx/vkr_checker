@@ -106,6 +106,12 @@ python -m app.rq_worker
 | `DOCX_CONVERT_TIMEOUT` | `300` (`120` в образе) | Таймаут конвертации LibreOffice, секунды |
 | `LOG_JSON` | выключен | `1` — писать логи воркера и API одной JSON-строкой |
 | `LOG_LEVEL` | `INFO` | Уровень логирования при `LOG_JSON=1` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Адрес Ollama для воркера извлечения |
+| `EXTRACTION_MODEL` | `qwen3.5:4b` | Модель Ollama, которая извлекает правила |
+| `EXTRACTION_REQUEST_TIMEOUT` | `300` | Таймаут одного запроса к Ollama, секунды |
+| `EXTRACTION_CONNECT_TIMEOUT` | `5` | Проверка доступности Ollama перед извлечением, секунды |
+| `EXTRACTION_FAKE` | выключен | `1` — детерминированный FakeExtractor вместо Ollama (тесты и отладка) |
+| `EXTRACTION_ML_PATH` | `../ML` от `backend` | Каталог ML-конвейера, если он лежит не рядом с backend |
 
 Задача ставится с `job_id = check_id`, поэтому повторная постановка той же
 проверки не создаёт дубль. Воркер вызывает `app.jobs.run_check_job`: тот
@@ -159,6 +165,18 @@ REDIS_URL=redis://redis:6379/1 PROCESSING_TIMEOUT=900 docker compose up --build
 текущей задачи Compose даёт `stop_grace_period` 620 секунд — чуть больше
 `PROCESSING_TIMEOUT`.
 
+Воркер извлечения правил — отдельный сервис `extractor`: он собирается из
+`backend/Dockerfile.extractor` с контекстом — корнем репозитория, потому что в
+образ нужны и `backend/`, и `ML/`. Образ не содержит LibreOffice: методички
+`.docx`/`.pdf` читаются напрямую. Рядом работают `ollama` и одноразовый
+`ollama-init`, который скачивает `EXTRACTION_MODEL`; `extractor` стартует
+только после успешного `pull`.
+
+```bash
+docker compose up -d db redis ollama ollama-init api extractor
+docker compose logs -f extractor ollama ollama-init
+```
+
 ### Повторы и таймауты
 
 При исключении RQ повторяет задачу: две повторные попытки с паузой 60 и 180
@@ -173,3 +191,48 @@ REDIS_URL=redis://redis:6379/1 PROCESSING_TIMEOUT=900 docker compose up --build
 обновить стадию или терминальный статус получает отказ по владению: он
 удаляет только свой временный каталог `results/.tmp-<uuid>`, а итоговый
 каталог, находки и счётчики победителя остаются нетронутыми.
+
+## Извлечение правил из методички
+
+`POST /api/v1/extractions` сохраняет методичку в
+`<UPLOAD_STORAGE_DIR>/extractions/<id>/guidelines.<ext>` и ставит в очередь
+`extractions` задачу `app.extraction_jobs.run_extraction_job`
+(`job_id = extraction_id`, таймаут `EXTRACTION_TIMEOUT`, без повторов).
+Воркер проходит этапы `parse_guidelines` → `extract` → `validate` → `save`:
+читает текст DOCX/PDF, отправляет его в Ollama через
+`ML/contract_extractor.py`, проверяет JSON по контракту
+`ML/contract_models.py` и атомарно пишет `result.json`. Готовый файл отдаёт
+`GET /api/v1/extractions/{id}/result` как вложение.
+
+Статусы и русские подписи те же, что у проверок (`queued`/«в очереди»,
+`processing`/«в работе», `completed`/«готово», `failed`/«ошибка»); в
+`processing` поле `stage` показывает текущий этап. Ошибки извлечения:
+`guideline_not_recognized` (правил не нашлось или ответ не по схеме),
+`parse_error` (файл не читается), `encrypted_docx` (методичка под паролем),
+`extraction_unavailable` (Ollama недоступна или модель не скачана), `timeout`
+(не уложились в `EXTRACTION_TIMEOUT`). Тексты и `error_next_step` — в
+`app/errors.py`.
+
+ML изолирован в `backend/extraction/ml_adapter.py`: единственная точка входа —
+`extract(text, model, base_url) -> dict`, остальное (валидация, сохранение,
+статусы, логи) живёт в `backend/extraction/runner.py` и
+`backend/app/extraction_jobs.py`. Благодаря этому тесты подменяют ML через
+`EXTRACTION_FAKE=1` и не требуют живой Ollama. ML-модули импортируются с
+`PYTHONPATH=/app/ML`; локально достаточно `export PYTHONPATH="$PWD/../ML"`.
+
+Локальный запуск воркера извлечения:
+
+```bash
+cd backend
+export DATABASE_URL='postgresql+psycopg://vkr_checker:local-dev-password@localhost:5432/vkr_checker_db'
+export REDIS_URL='redis://localhost:6379/0'
+export UPLOAD_STORAGE_DIR='./data/uploads'
+export OLLAMA_BASE_URL='http://localhost:11434'
+export EXTRACTION_MODEL='qwen3.5:4b'
+export PYTHONPATH="$PWD/../ML"
+python -m app.rq_worker --queue extractions
+```
+
+Без Ollama: `EXTRACTION_FAKE=1 python -m app.rq_worker --queue extractions
+--burst` обработает очередь детерминированным FakeExtractor. Полное описание
+этапов, таймаутов и логов — в [PIPELINE.md](PIPELINE.md).

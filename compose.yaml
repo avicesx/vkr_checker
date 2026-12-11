@@ -39,6 +39,8 @@ services:
       UPLOAD_STORAGE_DIR: /app/data/uploads
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       PROCESSING_TIMEOUT: ${PROCESSING_TIMEOUT:-600}
+      # Таймаут фоновой задачи извлечения: API передаёт его в RQ при постановке.
+      EXTRACTION_TIMEOUT: ${EXTRACTION_TIMEOUT:-10800}
     ports:
       - "8000:8000"
     volumes:
@@ -83,6 +85,65 @@ services:
     stop_grace_period: 620s
     restart: unless-stopped
 
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      # `ollama list` поднимает локальный сервер и проверяет его через API.
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # Одноразовый pull модели: воркер извлечения не должен стартовать, пока
+  # модель не скачана, иначе первая же методичка получит extraction_unavailable.
+  ollama-init:
+    image: ollama/ollama:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ollama pull \"$${EXTRACTION_MODEL}\""]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      EXTRACTION_MODEL: ${EXTRACTION_MODEL:-qwen3.5:4b}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  # Воркер извлечения правил: backend + ML в одном образе, контекст — корень
+  # репозитория (см. backend/Dockerfile.extractor).
+  extractor:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.extractor
+    command: ["python", "-m", "app.rq_worker", "--queue", "extractions"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://vkr_checker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/vkr_checker_db
+      UPLOAD_STORAGE_DIR: /app/data/uploads
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      OLLAMA_BASE_URL: http://ollama:11434
+      EXTRACTION_MODEL: ${EXTRACTION_MODEL:-qwen3.5:4b}
+      EXTRACTION_TIMEOUT: ${EXTRACTION_TIMEOUT:-10800}
+      EXTRACTION_REQUEST_TIMEOUT: ${EXTRACTION_REQUEST_TIMEOUT:-300}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - uploads_data:/app/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # Ждём именно завершения pull, а не только healthcheck Ollama.
+      ollama-init:
+        condition: service_completed_successfully
+    # RQ дорабатывает текущее извлечение по SIGTERM: ждём дольше job_timeout,
+    # иначе docker compose stop убьёт задачу и строка останется в processing.
+    stop_grace_period: 10860s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   uploads_data:
+  ollama_data:
