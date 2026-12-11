@@ -1,18 +1,26 @@
-"""Запуск RQ-воркера проверок: ``python -m app.rq_worker``.
+"""Запуск RQ-воркера: ``python -m app.rq_worker``.
 
 Воркер слушает очередь ``checks`` в Redis (``REDIS_URL``) и выполняет задания
 ``app.jobs.run_check_job``. Таймаут одной попытки берётся из параметров самого
 задания (``job_timeout`` = ``PROCESSING_TIMEOUT``), поэтому здесь ничего не
 задаётся.
 
-Остановка штатная: SIGTERM/SIGINT просят воркер доработать текущее задание и
-выйти, досылающие обработчики возвращают код выхода 0.
+Планировщик RQ включён по умолчанию (``with_scheduler=True``): без него
+отложенные повторы ``Retry(60/180)`` и задача реапера никогда не попадали бы в
+очередь. В burst-режиме RQ переносит уже наступившие отложенные задания в
+очередь перед обработкой. Отключить планировщик можно ``--no-scheduler``
+(например, воркеру извлечения правил, у которого нет отложенных заданий).
+
+Остановка: SIGTERM/SIGINT обрабатывает сам RQ — он дорабатывает текущее
+задание и выходит. Свои обработчики сигналов здесь не ставятся: ``work()``
+всё равно перетирает их своими.
 
 Аргументы:
     ``--url`` / ``REDIS_URL`` — брокер RQ;
     ``--queue`` / ``RQ_QUEUE_NAME`` — имя очереди (по умолчанию ``checks``);
     ``--burst`` — обработать очередь и выйти (используется тестами и cron-запусками);
     ``--max-jobs N`` — выйти после N заданий;
+    ``--no-scheduler`` — не поднимать планировщик RQ;
     ``--log-level`` — уровень логов (по умолчанию ``INFO``);
     ``--quiet`` — без периодических сообщений в консоль.
 """
@@ -22,9 +30,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import signal
 import sys
-from types import FrameType
 from typing import Sequence
 
 from redis import Redis
@@ -55,25 +61,31 @@ def setup_logging(level: str = "INFO") -> None:
         root.addHandler(handler)
 
 
-def _install_signal_handlers(worker: Worker) -> None:
-    """SIGTERM/SIGINT просят воркер остановиться после текущего задания."""
+def reap_on_start(queue: Queue) -> list[str]:
+    """Закрывает зависшие проверки при старте и создаёт цепочку реапера.
 
-    def handle(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
-        LOGGER.warning(
-            "Получен сигнал %s (%s): завершаю текущую проверку и останавливаюсь",
-            signum,
-            signal.Signals(signum).name if hasattr(signal, "Signals") else signum,
-        )
-        worker.request_stop()
-
-    for name in ("SIGTERM", "SIGINT"):
-        signum = getattr(signal, name, None)
-        if signum is None:
-            continue
-        try:
-            signal.signal(signum, handle)
-        except (ValueError, OSError):  # pragma: no cover - не главный поток
-            LOGGER.debug("Не удалось установить обработчик %s", name)
+    RQ не вызывает ``on_failure``, если воркер убит (``AbandonedJobError``) или
+    задание снято с учёта, поэтому старт — это ещё одна гарантированная точка
+    реагирования. Ошибки базы не должны мешать воркеру подняться: пишем лог и
+    продолжаем (следующая попытка — у периодического реапера).
+    """
+    closed: list[str] = []
+    try:
+        factory = jobs.get_session_factory()
+        with factory.begin() as session:
+            closed = jobs.reap_stale_checks(session)
+    except Exception:  # noqa: BLE001 — старт воркера важнее уборки
+        LOGGER.exception("Реапер при старте не смог закрыть зависшие проверки")
+    else:
+        if closed:
+            LOGGER.warning(
+                "Реапер при старте закрыл %s зависших проверок как timeout",
+                len(closed),
+            )
+        else:
+            LOGGER.info("Реапер при старте: зависших проверок нет")
+    rq_queue.ensure_reaper_scheduled(queue=queue)
+    return closed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +118,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Выйти после N выполненных заданий.",
+    )
+    parser.add_argument(
+        "--no-scheduler",
+        action="store_true",
+        help=(
+            "Не поднимать планировщик RQ. По умолчанию он включён, иначе "
+            "отложенные повторы и реапер не попадут в очередь."
+        ),
     )
     parser.add_argument(
         "--log-level",
@@ -150,12 +170,15 @@ def run(argv: Sequence[str] | None = None) -> int:
         return 2
 
     worker = Worker([queue], connection=queue.connection)
-    _install_signal_handlers(worker)
+    is_checks_queue = queue.name == rq_queue.queue_name()
+    if is_checks_queue:
+        reap_on_start(queue)
     LOGGER.info(
-        "RQ-воркер запущен: очередь %s, redis %s, данных %s",
+        "RQ-воркер запущен: очередь %s, redis %s, данных %s, планировщик %s",
         queue.name,
         rq_queue.redacted_redis_url(url),
         jobs.redacted_database_url(),
+        "выключен" if args.no_scheduler else "включён",
     )
     rq_level = "WARNING" if args.quiet else args.log_level
     try:
@@ -163,7 +186,7 @@ def run(argv: Sequence[str] | None = None) -> int:
             burst=bool(args.burst),
             logging_level=rq_level,
             max_jobs=args.max_jobs,
-            with_scheduler=False,
+            with_scheduler=not args.no_scheduler,
         )
     finally:
         LOGGER.info("RQ-воркер остановлен")

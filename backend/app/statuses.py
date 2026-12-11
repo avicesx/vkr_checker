@@ -39,6 +39,9 @@ MAX_ATTEMPTS = 3
 #: Задержки повторов RQ в секундах: 1-я и 2-я повторные попытки.
 RETRY_INTERVALS = (60, 180)
 
+#: Как часто воркер проверок запускает реапер зависших строк, в секундах.
+DEFAULT_REAPER_INTERVAL = 60.0
+
 #: Машиночитаемый код ошибки задачи, не уложившейся в отведённое время.
 STALE_ERROR_CODE = "timeout"
 
@@ -99,4 +102,23 @@ def timeout_error_message(
         "Проверка заняла слишком много времени: обработка не завершилась за "
         f"{seconds} с и исчерпала {attempts} {attempts_word(attempts)}. "
         "Попробуйте отправить документ ещё раз."
+    )
+
+
+def reaper_timeout_message(
+    timeout: float = DEFAULT_PROCESSING_TIMEOUT,
+    attempts: int = 1,
+) -> str:
+    """Текст ошибки, которой реапер закрывает зависшую ``processing``-строку.
+
+    Сообщение не утверждает, что попытки исчерпаны: реапер закрывает и первую
+    попытку, если воркер перестал отвечать (например, упал с
+    ``AbandonedJobError``).
+    """
+    seconds = int(round(timeout))
+    attempts_word_value = attempts_word(attempts)
+    return (
+        "Проверка зависла в работе: воркер не завершил обработку за "
+        f"{seconds} с (попыток: {attempts} {attempts_word_value}). "
+        "Задача закрыта как timeout — отправьте документ ещё раз."
     )

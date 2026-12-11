@@ -33,4 +33,4 @@ RUN groupadd --system app \
 
 USER app
 
-CMD ["python", "-m", "app.rq_worker", "--queue", "extractions"]
+CMD ["python", "-m", "app.rq_worker", "--queue", "extractions", "--no-scheduler"]

@@ -19,13 +19,16 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import timedelta
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import redis
 from redis import Redis
 from rq import Callback, Queue, Retry
 from rq.exceptions import NoSuchJobError
 from rq.job import Job, JobStatus
+from rq.registry import ScheduledJobRegistry
 
 from . import statuses
 from .errors import QUEUE_UNAVAILABLE_MESSAGE, QueueUnavailableError
@@ -41,6 +44,12 @@ EXTRACTION_JOB_FUNCTION = "app.extraction_jobs.run_extraction_job"
 
 #: Колбэк RQ, закрывающий извлечение терминальным ``failed`` по таймауту.
 EXTRACTION_FAILURE_CALLBACK = "app.extraction_jobs.mark_extraction_failure"
+
+#: Задача технического обслуживания: закрывает зависшие проверки.
+REAPER_JOB_FUNCTION = "app.jobs.reap_stale_checks_job"
+
+#: Таймаут одной задачи реапера (сам он ходит только в PostgreSQL).
+REAPER_JOB_TIMEOUT = 120
 
 #: Таймаут одной попытки извлечения правил: 3 часа.
 DEFAULT_EXTRACTION_TIMEOUT = 10800.0
@@ -181,6 +190,124 @@ def enqueue_check(
         policy.max,
     )
     return job
+
+
+def reaper_interval() -> float:
+    """Интервал реапера из ``REAPER_INTERVAL`` (по умолчанию 60 с)."""
+    raw = os.environ.get("REAPER_INTERVAL")
+    if not raw:
+        return statuses.DEFAULT_REAPER_INTERVAL
+    try:
+        value = float(raw)
+    except ValueError:
+        LOGGER.warning(
+            "Некорректный REAPER_INTERVAL=%r, использую %s",
+            raw,
+            statuses.DEFAULT_REAPER_INTERVAL,
+        )
+        return statuses.DEFAULT_REAPER_INTERVAL
+    if value <= 0:
+        LOGGER.warning(
+            "REAPER_INTERVAL=%r должен быть > 0, использую %s",
+            raw,
+            statuses.DEFAULT_REAPER_INTERVAL,
+        )
+        return statuses.DEFAULT_REAPER_INTERVAL
+    return value
+
+
+def schedule_reaper(
+    *,
+    queue: Queue | None = None,
+    connection: Redis | None = None,
+    url: str | None = None,
+    name: str | None = None,
+    delay: float | None = None,
+    job_id: str | None = None,
+) -> Job | None:
+    """Планирует очередной запуск реапера зависших проверок.
+
+    Задача кладётся в отложенную очередь RQ (``enqueue_in``); чтобы она
+    реально исполнилась, воркер должен работать с ``with_scheduler=True``.
+    ``job_id`` для штатного запуска уникален, иначе повторный старт воркера
+    перезаписывал бы отложенное задание; для bootstrap-запуска можно передать
+    фиксированный id — тогда активное задание переиспользуется.
+
+    Redis недоступен — это не ошибка воркера: возвращаем ``None`` и пишем
+    предупреждение (сам воркер всё равно не сможет работать без Redis).
+    """
+    target = queue or get_queue(connection=connection, url=url, name=name)
+    seconds = reaper_interval() if delay is None else max(0.0, float(delay))
+    target_id = job_id or f"checks-reaper-{uuid4().hex[:12]}"
+    try:
+        if job_id:
+            existing = _fetch_job(target.connection, target_id)
+            if existing is not None and existing.get_status() in ACTIVE_JOB_STATUSES:
+                LOGGER.debug(
+                    "Реапер уже запланирован (job_id=%s, статус=%s)",
+                    target_id,
+                    existing.get_status(),
+                )
+                return existing
+        job = target.enqueue_in(
+            timedelta(seconds=seconds),
+            REAPER_JOB_FUNCTION,
+            job_id=target_id,
+            job_timeout=REAPER_JOB_TIMEOUT,
+            description="Реапер зависших проверок",
+        )
+    except _CONNECTION_ERRORS as exc:
+        LOGGER.warning(
+            "Не удалось запланировать реапер (%s): %s",
+            redacted_redis_url(url),
+            exc,
+        )
+        return None
+
+    LOGGER.info(
+        "Реапер запланирован через %s с (job_id=%s, очередь=%s)",
+        int(round(seconds)),
+        job.id,
+        target.name,
+    )
+    return job
+
+
+def ensure_reaper_scheduled(
+    *,
+    queue: Queue | None = None,
+    connection: Redis | None = None,
+    url: str | None = None,
+    name: str | None = None,
+    delay: float | None = None,
+) -> Job | None:
+    """Гарантирует ровно одну отложенную задачу реапера в очереди.
+
+    Планировщик RQ переносит отложенные задания в очередь, а сама задача
+    реапера вызывает эту функцию после работы. Если цепочка уже существует
+    (например, воркер перезапустили), второе задание не создаётся.
+    """
+    target = queue or get_queue(connection=connection, url=url, name=name)
+    try:
+        registry = ScheduledJobRegistry(queue=target)
+        for job_id in registry.get_job_ids():
+            try:
+                existing = Job.fetch(job_id, connection=target.connection)
+            except NoSuchJobError:
+                continue
+            if existing.func_name == REAPER_JOB_FUNCTION:
+                LOGGER.debug("Цепочка реапера уже существует (job_id=%s)", job_id)
+                return existing
+    except _CONNECTION_ERRORS as exc:
+        LOGGER.warning(
+            "Не удалось проверить отложенный реапер (%s): %s",
+            redacted_redis_url(url),
+            exc,
+        )
+        return None
+    return schedule_reaper(
+        queue=target, connection=target.connection, url=url, delay=delay
+    )
 
 
 def extraction_queue_name() -> str:

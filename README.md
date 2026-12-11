@@ -46,8 +46,13 @@ RQ, состояние задач хранится в PostgreSQL. Compose под
 очереди», `processing` — «в работе», `completed` — «готово», `failed` —
 «ошибка». Поле `status_label` приходит рядом с машиночитаемым `status`.
 
-Таймауты: проверка — `PROCESSING_TIMEOUT` (600 с, с двумя повторами через 60 и
-180 с); извлечение — `EXTRACTION_TIMEOUT` (10800 с, без повторов). Ошибки
+Таймауты: проверка — `PROCESSING_TIMEOUT` (600 с, две повторные попытки через
+60 и 180 с исполняет планировщик RQ, после них — терминальный `failed`
+(а при превышении таймаута — `failed/timeout`);
+извлечение — `EXTRACTION_TIMEOUT` (10800 с, без повторов). Зависшие в
+`processing` строки (упавший воркер, перезапуск контейнера) закрывает реапер
+`app.jobs.reap_stale_checks_job` — при старте воркера и далее раз в
+`REAPER_INTERVAL` секунд. Ошибки
 отдаются кодом и человеческим текстом: `queue_unavailable` (Redis недоступен,
 HTTP 503), `corrupted_docx`, `encrypted_docx`, `corrupted_pdf`, `parse_error`,
 `conversion_error`, `timeout`, `storage_error`; для извлечения —

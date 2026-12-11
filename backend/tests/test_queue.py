@@ -7,8 +7,8 @@
 
 Проверяется поведение очереди: ``POST`` в API ставит задание, воркер в
 burst-режиме доводит проверку до ``completed``, ошибка пайплайна даёт
-``failed`` с кодом и повтором RQ, зависшая попытка забирается повторно, а
-таймаут закрывает строку терминальным ``failed``.
+``failed`` с кодом и повтором RQ, а зависшая или просроченная попытка
+закрывается терминальным ``failed``/timeout, а не перехватывается заново.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from uuid import uuid4
 
 import pytest
 from redis.exceptions import RedisError
-from rq import Queue, SimpleWorker
+from rq import Queue, Retry, SimpleWorker
 from rq.job import Job, JobStatus
 from rq.registry import ScheduledJobRegistry
 from rq.timeouts import JobTimeoutException
@@ -33,12 +33,12 @@ from sqlalchemy import func, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 
-from app import jobs, statuses
+from app import jobs, rq_worker, statuses
 from app.database import create_database_engine, create_session_factory
 from app.errors import QUEUE_UNAVAILABLE_MESSAGE, QueueUnavailableError
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
-from app.rq_queue import create_connection, enqueue_check
+from app.rq_queue import create_connection, enqueue_check, schedule_reaper
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 REDIS_TEST_URL = os.environ.get("REDIS_TEST_URL")
@@ -149,6 +149,7 @@ def _insert_check(
     attempts: int = 0,
     started_at: datetime | None = None,
     error_message: str | None = None,
+    error_code: str | None = None,
 ) -> str:
     """Вставляет запись проверки в нужном состоянии очереди."""
     check_id = str(uuid4())
@@ -157,9 +158,9 @@ def _insert_check(
             text(
                 "INSERT INTO upload_check (id, status, created_at, thesis_filename, "
                 "thesis_path, guidelines_filename, guidelines_path, attempts, "
-                "started_at, error_message) VALUES (:id, :status, now(), "
+                "started_at, error_message, error_code) VALUES (:id, :status, now(), "
                 "'thesis.docx', '/data/thesis.docx', 'guide.docx', "
-                "'/data/guide.docx', :attempts, :started_at, :error_message)"
+                "'/data/guide.docx', :attempts, :started_at, :error_message, :error_code)"
             ),
             {
                 "id": check_id,
@@ -167,6 +168,7 @@ def _insert_check(
                 "attempts": attempts,
                 "started_at": started_at,
                 "error_message": error_message,
+                "error_code": error_code,
             },
         )
     return check_id
@@ -213,10 +215,21 @@ def _completed_runner(check_id: str, factory, storage_dir, *, expected_attempt: 
     return SimpleNamespace(status=statuses.STATUS_COMPLETED, total_findings=3)
 
 
-def _run_worker(queue: Queue) -> None:
-    """Обрабатывает очередь до опустошения в том же процессе."""
+def _run_worker(queue: Queue, *, with_scheduler: bool = False) -> None:
+    """Обрабатывает очередь до опустошения в том же процессе.
+
+    ``with_scheduler=True`` повторяет поведение боевого воркера: перед
+    обработкой RQ переносит наступившие отложенные задания в очередь.
+    """
     worker = SimpleWorker([queue], connection=queue.connection)
-    assert worker.work(burst=True) is True
+    assert (
+        worker.work(
+            burst=True,
+            with_scheduler=with_scheduler,
+            logging_level="WARNING",
+        )
+        is True
+    )
 
 
 def test_enqueue_creates_idempotent_job(checks_queue: Queue, monkeypatch) -> None:
@@ -228,6 +241,7 @@ def test_enqueue_creates_idempotent_job(checks_queue: Queue, monkeypatch) -> Non
     assert job.func_name == "app.jobs.run_check_job"
     assert job.timeout == 42
     assert job.retries_left == 2
+    assert job.retry_intervals == [60, 180]
     assert job.failure_callback.__name__ == "mark_job_failure"
     assert len(checks_queue) == 1
 
@@ -321,20 +335,22 @@ def test_second_attempt_reclaims_failed_check(
     assert second["error_message"] is None
 
 
-def test_stale_processing_check_is_reclaimed(
+def test_stale_processing_check_is_closed_as_timeout(
     job_env, engine, session_factory
 ) -> None:
-    """Зависшая processing-строка (attempts < MAX) забирается новой попыткой."""
+    """Зависшая processing-строка не перехватывается, а закрывается timeout."""
     check_id = _insert_check(engine)
     with session_factory.begin() as session:
         assert jobs.start_attempt(session, check_id, timeout=600) == 1
     _age_started_at(engine, check_id, timedelta(minutes=11))
 
     with session_factory.begin() as session:
-        assert jobs.start_attempt(session, check_id, timeout=600) == 2
+        assert jobs.start_attempt(session, check_id, timeout=600) is None
     row = _row(engine, check_id)
-    assert row["status"] == statuses.STATUS_PROCESSING
-    assert row["attempts"] == 2
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert row["attempts"] == 1
+    assert "600" in (row["error_message"] or "")
 
 
 def test_fresh_processing_check_is_not_reclaimed(
@@ -370,12 +386,12 @@ def test_stale_check_with_exhausted_attempts_fails_by_timeout(
 
 
 def test_rq_timeout_callback_marks_check_failed(job_env, engine, session_factory) -> None:
-    """Колбэк on_failure при последней попытке закрывает строку timeout."""
+    """Колбэк on_failure закрывает строку timeout (таймаут уже случился)."""
     check_id = _insert_check(
         engine,
         status=statuses.STATUS_PROCESSING,
         attempts=statuses.MAX_ATTEMPTS,
-        started_at=datetime.now(timezone.utc),
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=11),
     )
     job = SimpleNamespace(id=check_id, args=[check_id])
 
@@ -387,10 +403,10 @@ def test_rq_timeout_callback_marks_check_failed(job_env, engine, session_factory
     assert "600" in (row["error_message"] or "")
 
 
-def test_rq_timeout_callback_keeps_check_for_retry(
-    job_env, engine, session_factory
+def test_timeout_closes_check_and_delayed_retry_does_not_resurrect_it(
+    job_env, engine, checks_queue: Queue, monkeypatch
 ) -> None:
-    """Промежуточный таймаут оставляет processing: RQ выполнит повтор."""
+    """Таймаут терминален: даже пришедший позже повтор RQ не оживляет строку."""
     check_id = _insert_check(
         engine,
         status=statuses.STATUS_PROCESSING,
@@ -402,8 +418,244 @@ def test_rq_timeout_callback_keeps_check_for_retry(
     jobs.mark_job_failure(job, None, JobTimeoutException, JobTimeoutException())
 
     row = _row(engine, check_id)
-    assert row["status"] == statuses.STATUS_PROCESSING
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert "600" in (row["error_message"] or "")
+
+    # Отложенный повтор RQ всё-таки приходит в очередь — строка не оживает.
+    enqueue_check(check_id, queue=checks_queue)
+    monkeypatch.setattr(jobs, "_run_pipeline", _completed_runner)
+    _run_worker(checks_queue)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert row["attempts"] == 1
+
+
+def test_timeout_is_terminal_when_retry_arrives(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """Повтор после таймаута закрывает зависшую строку, а не начинает попытку."""
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=1,
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=11),
+    )
+    enqueue_check(
+        check_id,
+        queue=checks_queue,
+        retry=Retry(max=2, interval=[1, 1]),
+    )
+    monkeypatch.setattr(jobs, "_run_pipeline", _completed_runner)
+
+    _run_worker(checks_queue)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert row["attempts"] == 1
+    assert "600" in (row["error_message"] or "")
+    assert Job.fetch(check_id, connection=checks_queue.connection).get_status() == (
+        JobStatus.FINISHED
+    )
+
+
+def test_scheduled_retry_executes_after_delay_and_completes(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """Повтор RQ реально исполняется планировщиком: 1-я попытка падает, 2-я — успех."""
+    check_id = _insert_check(engine)
+    enqueue_check(
+        check_id,
+        queue=checks_queue,
+        retry=Retry(max=2, interval=[1, 1]),
+    )
+    attempts_seen: list[int] = []
+
+    def flaky(check_id, factory, storage_dir, *, expected_attempt):
+        attempts_seen.append(expected_attempt)
+        if expected_attempt == 1:
+            raise RuntimeError("сбой первой попытки")
+        return _completed_runner(
+            check_id, factory, storage_dir, expected_attempt=expected_attempt
+        )
+
+    monkeypatch.setattr(jobs, "_run_pipeline", flaky)
+
+    _run_worker(checks_queue, with_scheduler=True)
+    first = _row(engine, check_id)
+    assert first["status"] == statuses.STATUS_FAILED
+    assert first["attempts"] == 1
+    job = Job.fetch(check_id, connection=checks_queue.connection)
+    assert job.get_status() == JobStatus.SCHEDULED
+    assert job.retries_left == 1
+
+    time.sleep(1.3)
+    _run_worker(checks_queue, with_scheduler=True)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_COMPLETED
+    assert row["attempts"] == 2
     assert row["error_code"] is None
+    assert attempts_seen == [1, 2]
+    assert Job.fetch(check_id, connection=checks_queue.connection).get_status() == (
+        JobStatus.FINISHED
+    )
+
+
+def test_retries_are_exhausted_after_three_attempts(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """После трёх падений строка failed/attempts=3, повторов больше нет."""
+    check_id = _insert_check(engine)
+    enqueue_check(
+        check_id,
+        queue=checks_queue,
+        retry=Retry(max=2, interval=[1, 1]),
+    )
+    attempts_seen: list[int] = []
+
+    def always_broken(check_id, factory, storage_dir, *, expected_attempt):
+        attempts_seen.append(expected_attempt)
+        raise RuntimeError("стабильный сбой пайплайна")
+
+    monkeypatch.setattr(jobs, "_run_pipeline", always_broken)
+
+    for attempt in range(3):
+        _run_worker(checks_queue, with_scheduler=True)
+        if attempt < 2:
+            time.sleep(1.3)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == "internal_error"
+    assert row["attempts"] == 3
+    assert "стабильный сбой" in (row["error_message"] or "")
+    assert attempts_seen == [1, 2, 3]
+    job = Job.fetch(check_id, connection=checks_queue.connection)
+    assert job.get_status() == JobStatus.FAILED
+    assert not job.retries_left
+
+    # Третья попытка закрыла строку, и в отложенной очереди ничего не осталось.
+    assert check_id not in ScheduledJobRegistry(queue=checks_queue)
+
+
+def test_reaper_closes_abandoned_processing_check(
+    job_env, engine, session_factory, monkeypatch
+) -> None:
+    """Реапер закрывает зависшую processing-строку как failed/timeout."""
+    monkeypatch.setenv("PROCESSING_TIMEOUT", "5")
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=1,
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+
+    with session_factory.begin() as session:
+        closed = jobs.reap_stale_checks(session)
+
+    assert closed == [check_id]
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert "5" in (row["error_message"] or "")
+    assert row["attempts"] == 1
+    assert row["finished_at"] is not None
+
+    # Закрытая таймаутом строка терминальна и не перезапускается.
+    with session_factory.begin() as session:
+        assert jobs.start_attempt(session, check_id, timeout=5) is None
+
+
+def test_scheduled_reaper_job_closes_abandoned_check(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """Отложенная задача реапера исполняется воркером и закрывает строку."""
+    monkeypatch.setenv("PROCESSING_TIMEOUT", "600")
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=1,
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=11),
+    )
+    schedule_reaper(queue=checks_queue, delay=0)
+    time.sleep(0.05)
+
+    _run_worker(checks_queue, with_scheduler=True)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert "600" in (row["error_message"] or "")
+
+    # Реапер перепланировал себя, чтобы цепочка не оборвалась.
+    reaper_jobs = [
+        job_id
+        for job_id in ScheduledJobRegistry(queue=checks_queue).get_job_ids()
+        if Job.fetch(job_id, connection=checks_queue.connection).func_name
+        == "app.jobs.reap_stale_checks_job"
+    ]
+    assert len(reaper_jobs) == 1
+
+
+def test_reap_on_start_closes_stale_check_and_schedules_chain(
+    job_env, engine, checks_queue: Queue
+) -> None:
+    """Старт воркера чистит строки упавшего воркера и создаёт цепочку реапера."""
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=1,
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=11),
+    )
+
+    closed = rq_worker.reap_on_start(checks_queue)
+
+    assert closed == [check_id]
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    registry = ScheduledJobRegistry(queue=checks_queue)
+    assert any(
+        Job.fetch(job_id, connection=checks_queue.connection).func_name
+        == "app.jobs.reap_stale_checks_job"
+        for job_id in registry.get_job_ids()
+    )
+
+
+def test_rq_worker_enables_scheduler_by_default_and_can_disable_it(
+    job_env, checks_queue: Queue, monkeypatch
+) -> None:
+    """Боевой воркер поднимает планировщик, ``--no-scheduler`` его отключает."""
+    captured: dict[str, object] = {}
+
+    class FakeWorker:
+        def __init__(self, queues, connection):
+            self.queues = queues
+            self.connection = connection
+
+        def work(self, **kwargs):
+            captured.update(kwargs)
+            return True
+
+    monkeypatch.setattr(rq_worker, "Worker", FakeWorker)
+    base = [
+        "--url",
+        os.environ["REDIS_TEST_URL"],
+        "--queue",
+        checks_queue.name,
+        "--burst",
+    ]
+
+    assert rq_worker.run(base) == 0
+    assert captured["with_scheduler"] is True
+
+    captured.clear()
+    assert rq_worker.run([*base, "--no-scheduler"]) == 0
+    assert captured["with_scheduler"] is False
 
 
 def test_enqueue_raises_clear_error_when_redis_unavailable(monkeypatch) -> None:

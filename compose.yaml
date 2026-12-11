@@ -77,6 +77,8 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       PROCESSING_TIMEOUT: ${PROCESSING_TIMEOUT:-600}
       CHECK_TIMEOUT: ${CHECK_TIMEOUT:-300}
+      # Как часто реапер закрывает зависшие processing-строки (failed/timeout).
+      REAPER_INTERVAL: ${REAPER_INTERVAL:-60}
       ARTIFACT_DIR: ${ARTIFACT_DIR:-/app/data/uploads/results}
     volumes:
       - uploads_data:/app/data/uploads
@@ -122,7 +124,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile.extractor
-    command: ["python", "-m", "app.rq_worker", "--queue", "extractions"]
+    command: ["python", "-m", "app.rq_worker", "--queue", "extractions", "--no-scheduler"]
     environment:
       DATABASE_URL: postgresql+psycopg://vkr_checker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/vkr_checker_db
       UPLOAD_STORAGE_DIR: /app/data/uploads

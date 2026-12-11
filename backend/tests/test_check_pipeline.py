@@ -389,7 +389,7 @@ def test_rerun_does_not_duplicate_findings(pipeline_db, tmp_path: Path) -> None:
 
 
 def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> None:
-    """Зависшую задачу перехватывает второй исполнитель, первый получает отказ."""
+    """Упавшая попытка не перезаписывает итог новой: fencing по attempts."""
     _engine, session_factory = pipeline_db
     source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
     if not source.is_file():
@@ -402,9 +402,13 @@ def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> N
     assert first == 1
 
     with session_factory.begin() as session:
-        check = session.get(UploadedCheck, check_id)
-        assert check is not None
-        check.started_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+        jobs.mark_failed(
+            session,
+            check_id,
+            "internal_error",
+            "первая попытка упала",
+            expected_attempt=first,
+        )
     with session_factory.begin() as session:
         second = jobs.start_attempt(session, check_id, timeout=600)
     assert second == 2
