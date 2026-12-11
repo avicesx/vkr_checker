@@ -19,6 +19,8 @@ services:
 
   redis:
     image: redis:7-alpine
+    # Redis — транспорт очереди, а не хранилище: состояние проверок и
+    # извлечений лежит в PostgreSQL, поэтому персистентность Redis не нужна.
     command: ["redis-server", "--appendonly", "no"]
     ports:
       - "6379:6379"
@@ -47,6 +49,8 @@ services:
       - uploads_data:/app/data/uploads
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     healthcheck:
       test:

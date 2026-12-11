@@ -16,7 +16,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import statuses
 from app.artifact_names import document_stem, user_report_filename
-from app.errors import error_next_step
+from app.errors import error_next_step, error_retryable
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
 from app.rule_types import seed_rule_types
@@ -258,6 +258,7 @@ class CheckStore:
             error_next_step=(
                 error_next_step(check.error_code) if check.error_code else None
             ),
+            retryable=error_retryable(check.error_code) if check.error_code else False,
             queued_at=check.queued_at,
             started_at=check.started_at,
             finished_at=check.finished_at,

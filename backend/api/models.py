@@ -36,6 +36,7 @@ class CheckResponse(BaseModel):
                     "error_code": None,
                     "error_message": None,
                     "error_next_step": None,
+                    "retryable": False,
                     "queued_at": "2026-11-06T07:00:00Z",
                     "started_at": None,
                     "finished_at": None,
@@ -101,6 +102,14 @@ class CheckResponse(BaseModel):
             "коду ошибки из каталога app.errors."
         ),
     )
+    retryable: bool = Field(
+        default=False,
+        description=(
+            "Можно ли повторить операцию: True для временных ошибок (таймаут, "
+            "недоступность очереди или сервиса), False для ошибок в документе. "
+            "Для незавершённых проверок — False."
+        ),
+    )
     queued_at: datetime | None = Field(
         default=None, description="Время постановки проверки в очередь в UTC"
     )
@@ -137,6 +146,7 @@ class ExtractionResponse(BaseModel):
                     "error_code": None,
                     "error_message": None,
                     "error_next_step": None,
+                    "retryable": False,
                     "queued_at": "2026-12-11T09:00:00Z",
                     "started_at": None,
                     "finished_at": None,
@@ -193,6 +203,14 @@ class ExtractionResponse(BaseModel):
         description=(
             "Что пользователю сделать дальше при этой ошибке. Заполняется по "
             "коду ошибки из каталога app.errors."
+        ),
+    )
+    retryable: bool = Field(
+        default=False,
+        description=(
+            "Можно ли повторить извлечение: True для временных ошибок "
+            "(таймаут, недоступность сервиса извлечения), False для ошибок в "
+            "методичке. Для незавершённых извлечений — False."
         ),
     )
     queued_at: datetime | None = Field(

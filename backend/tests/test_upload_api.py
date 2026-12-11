@@ -100,6 +100,7 @@ def test_upload_creates_check_and_status_is_retrievable(
         assert created["status"] == "queued"
         assert created["status_label"] == "в очереди"
         assert created["error_next_step"] is None
+        assert created["retryable"] is False
         assert created["id"]
         assert created["queued_at"] is not None
         assert created["result_available"] is False
@@ -597,6 +598,7 @@ def test_corrupted_docx_fails_with_human_message(tmp_path: Path) -> None:
         "Файл повреждён или это не .docx. Пересохраните документ и загрузите снова."
     )
     assert status["error_next_step"]
+    assert status["retryable"] is False
     assert "this is definitely not a docx package" not in status["error_message"]
     assert str(stored) not in status["error_message"]
 
@@ -607,7 +609,17 @@ def test_openapi_contract_is_checked_in_and_matches_application() -> None:
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
     application_contract = create_app().openapi()
 
-    assert contract == application_contract
+    if contract != application_contract:
+        command = (
+            "python -c \"import json; from pathlib import Path; "
+            "from api.main import app; "
+            "Path('openapi.json').write_text(json.dumps(app.openapi(), "
+            "ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')\""
+        )
+        pytest.fail(
+            "backend/openapi.json рассинхронизирован со схемой приложения. "
+            "Перегенерируйте контракт из каталога backend:\n" + command
+        )
 
 
 def test_upload_storage_dir_environment_is_respected(

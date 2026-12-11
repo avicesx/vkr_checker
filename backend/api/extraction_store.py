@@ -23,7 +23,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import sessionmaker
 
 from app import statuses
-from app.errors import error_next_step
+from app.errors import error_next_step, error_retryable
 from app.models import ExtractionJob
 
 from .models import CheckStatus, ExtractionResponse
@@ -206,6 +206,7 @@ class ExtractionStore:
             error_next_step=(
                 error_next_step(job.error_code) if job.error_code else None
             ),
+            retryable=error_retryable(job.error_code) if job.error_code else False,
             queued_at=job.queued_at,
             started_at=job.started_at,
             finished_at=job.finished_at,

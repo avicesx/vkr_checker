@@ -54,6 +54,11 @@ API сразу создаёт строку в `queued`. Русские подп�
 подробности исключения и пути остаются только в логах. Те же поля и русские
 подписи статусов использует извлечение правил из методички.
 
+Поле `retryable` показывает, имеет ли смысл повторять операцию: `true` —
+временная ошибка (таймаут, недоступность Redis или сервиса извлечения, сбой
+хранилища), `false` — исправлять нужно сам документ. Для незавершённых строк
+оно равно `false`.
+
 | Код | Когда возникает |
 | --- | --- |
 | `corrupted_docx` | `.docx` повреждён или это не OOXML-пакет |
@@ -217,7 +222,8 @@ docker compose logs -f extractor ollama ollama-init
 `parse_error` (файл не читается), `encrypted_docx` (методичка под паролем),
 `extraction_unavailable` (Ollama недоступна или модель не скачана), `timeout`
 (не уложились в `EXTRACTION_TIMEOUT`). Тексты и `error_next_step` — в
-`app/errors.py`.
+`app/errors.py`, а поле `retryable` подсказывает, можно ли повторить
+извлечение без изменения методички.
 
 ML изолирован в `backend/extraction/ml_adapter.py`: единственная точка входа —
 `extract(text, model, base_url) -> dict`, остальное (валидация, сохранение,
@@ -242,3 +248,34 @@ python -m app.rq_worker --queue extractions
 Без Ollama: `EXTRACTION_FAKE=1 python -m app.rq_worker --queue extractions
 --burst` обработает очередь детерминированным FakeExtractor. Полное описание
 этапов, таймаутов и логов — в [PIPELINE.md](PIPELINE.md).
+
+## Тесты
+
+Тесты лежат в `backend/tests` и запускаются из каталога `backend`:
+
+```bash
+cd backend
+TEST_DATABASE_URL='postgresql+psycopg://postgres:postgres@localhost:5432/vkr_checker_test' \
+REDIS_TEST_URL='redis://localhost:6379/15' \
+python -m pytest tests/ -q
+```
+
+`TEST_DATABASE_URL` — PostgreSQL для тестов, которым нужна настоящая база.
+Имя базы должно содержать `test`: сквозные тесты создают и удаляют временные
+базы рядом с ней, поэтому без этого признака сценарий пропускается.
+
+`REDIS_TEST_URL` — отдельный номер базы Redis для тестов RQ. Формат —
+`redis://<host>:<port>/<db>`, например `redis://localhost:6379/15`;
+база должна быть пустой и не совпадать с `REDIS_URL` рабочего окружения.
+Без этой переменной тесты очереди (`tests/test_queue.py`) и сквозной
+RQ-цикл (`tests/test_check_loop_e2e.py`) пропускаются: в обычном отчёте это
+видно только как `skipped`, причина печатается при запуске с `-rs`.
+Поэтому зелёный прогон без `REDIS_TEST_URL` не проверяет работу воркера.
+
+Отдельные наборы:
+
+```bash
+python -m pytest tests/test_upload_api.py tests/test_extractions_api.py \
+    tests/test_check_result_api.py -q   # контракт API
+python -m pytest tests/test_errors.py -q  # каталог ошибок и подписи статусов
+```

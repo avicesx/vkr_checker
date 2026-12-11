@@ -65,6 +65,26 @@ def test_error_lookup_falls_back_to_internal_error() -> None:
 
 
 @pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("corrupted_docx", False),
+        ("encrypted_docx", False),
+        ("corrupted_pdf", False),
+        ("parse_error", False),
+        ("conversion_error", False),
+        ("timeout", True),
+        ("storage_error", True),
+        ("queue_unavailable", True),
+        ("extraction_unavailable", True),
+        ("no_such_code", True),
+    ],
+)
+def test_error_retryable_matches_catalog(code: str, expected: bool) -> None:
+    """Повтор разрешён для временных сбоев, но не для ошибок в документе."""
+    assert errors.error_retryable(code) is expected
+
+
+@pytest.mark.parametrize(
     ("exception", "suffix", "expected_code"),
     [
         (zipfile.BadZipFile("File is not a zip file"), ".docx", "corrupted_docx"),

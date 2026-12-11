@@ -274,6 +274,16 @@ def error_next_step(code: str | None) -> str:
     return error_spec(code).next_step
 
 
+def error_retryable(code: str | None) -> bool:
+    """Можно ли повторить операцию после этой ошибки.
+
+    ``True`` — временный сбой (таймаут, недоступность очереди или сервиса,
+    сбой хранилища), повтор осмыслен. ``False`` — проблема в самом документе:
+    без его исправления повтор ничего не изменит.
+    """
+    return error_spec(code).retryable
+
+
 def is_encrypted_document(path: str | Path) -> bool:
     """Проверяет, что OOXML-документ зашифрован паролем.
 

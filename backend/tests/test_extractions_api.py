@@ -168,6 +168,7 @@ def test_create_extraction_queues_and_returns_status(
         assert created["model"] == "qwen3.5:4b"
         assert created["error_code"] is None
         assert created["error_next_step"] is None
+        assert created["retryable"] is False
         assert created["queued_at"] is not None
         assert created["id"]
         assert enqueued == [created["id"]]
@@ -393,6 +394,7 @@ def test_enqueue_failure_marks_failed_and_returns_503(
     assert body["error_code"] == "queue_unavailable"
     assert body["error_message"] == QUEUE_UNAVAILABLE_MESSAGE
     assert body["error_next_step"]
+    assert body["retryable"] is True
     assert body["result_available"] is False
 
 

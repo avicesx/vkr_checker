@@ -1776,6 +1776,12 @@
             "title": "Error Next Step",
             "description": "Что пользователю сделать дальше при этой ошибке. Заполняется по коду ошибки из каталога app.errors."
           },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable",
+            "description": "Можно ли повторить операцию: True для временных ошибок (таймаут, недоступность очереди или сервиса), False для ошибок в документе. Для незавершённых проверок — False.",
+            "default": false
+          },
           "queued_at": {
             "anyOf": [
               {
@@ -1834,6 +1840,7 @@
             "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
             "queued_at": "2026-11-06T07:00:00Z",
             "result_available": false,
+            "retryable": false,
             "status": "queued",
             "status_label": "в очереди",
             "total_findings": 0,
@@ -1987,6 +1994,12 @@
             "title": "Error Next Step",
             "description": "Что пользователю сделать дальше при этой ошибке. Заполняется по коду ошибки из каталога app.errors."
           },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable",
+            "description": "Можно ли повторить извлечение: True для временных ошибок (таймаут, недоступность сервиса извлечения), False для ошибок в методичке. Для незавершённых извлечений — False.",
+            "default": false
+          },
           "queued_at": {
             "anyOf": [
               {
@@ -2044,6 +2057,7 @@
             "model": "qwen3.5:4b",
             "queued_at": "2026-12-11T09:00:00Z",
             "result_available": false,
+            "retryable": false,
             "rules_count": 0,
             "status": "queued",
             "status_label": "в очереди"
