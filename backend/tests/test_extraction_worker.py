@@ -779,16 +779,68 @@ def test_worker_reaps_extractions_on_start(
         assert len(scheduled) == 1
         from rq.job import Job
 
-        assert (
-            Job.fetch(scheduled[0], connection=connection).func_name
-            == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
-        )
+        reaper_job = Job.fetch(scheduled[0], connection=connection)
+        assert reaper_job.func_name == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
+        assert reaper_job.id.startswith("extractions-reaper-")
+        assert reaper_job.description == "Реапер зависших извлечений"
     finally:
         queue.delete(delete_jobs=True)
         connection.close()
 
     row = _job_row(database_url, extraction_id)
     assert row["error_code"] == "timeout"
+
+
+def test_ensure_extraction_reaper_chain_is_labelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ensure-цепочка реапера извлечений получает свой job_id, описание и живёт дальше."""
+    redis_url = os.environ.get("REDIS_TEST_URL")
+    if not redis_url:
+        pytest.skip("Для проверки реапера задайте REDIS_TEST_URL")
+    from redis import Redis
+    from rq.job import Job
+
+    monkeypatch.setenv("REDIS_URL", redis_url)
+    monkeypatch.setenv("RQ_EXTRACTION_QUEUE_NAME", f"extractions-reaper-{uuid4().hex[:8]}")
+    connection = Redis.from_url(redis_url, socket_connect_timeout=1.0)
+    try:
+        connection.ping()
+    except Exception as exc:  # pragma: no cover - зависит от окружения
+        connection.close()
+        pytest.skip(f"Redis недоступен по REDIS_TEST_URL: {exc}")
+
+    queue = rq_queue.get_extraction_queue(connection=connection)
+    try:
+        first = rq_queue.ensure_extraction_reaper_scheduled(queue=queue, delay=0)
+        assert first is not None
+        assert first.id.startswith("extractions-reaper-")
+        assert first.description == "Реапер зависших извлечений"
+        assert first.func_name == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
+
+        # Повторный ensure переиспользует существующее звено цепочки.
+        again = rq_queue.ensure_extraction_reaper_scheduled(queue=queue)
+        assert again is not None
+        assert again.id == first.id
+        assert queue.scheduled_job_registry.get_job_ids() == [first.id]
+
+        # Планировщик забирает созревшее задание из отложенных, а его
+        # выполнение перепланирует следующее звено цепочки с тем же префиксом
+        # и описанием.
+        queue.scheduled_job_registry.remove(first)
+        assert first.id not in queue.scheduled_job_registry.get_job_ids()
+        Job.fetch(first.id, connection=connection).perform()
+
+        scheduled = queue.scheduled_job_registry.get_job_ids()
+        assert len(scheduled) == 1
+        assert scheduled[0] != first.id
+        successor = Job.fetch(scheduled[0], connection=connection)
+        assert successor.id.startswith("extractions-reaper-")
+        assert successor.description == "Реапер зависших извлечений"
+        assert successor.func_name == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
+    finally:
+        queue.delete(delete_jobs=True)
+        connection.close()
 
 
 def test_reaper_job_reschedules_itself(
@@ -830,10 +882,10 @@ def test_reaper_job_reschedules_itself(
         assert len(scheduled) == 1
         from rq.job import Job
 
-        assert (
-            Job.fetch(scheduled[0], connection=connection).func_name
-            == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
-        )
+        reaper_job = Job.fetch(scheduled[0], connection=connection)
+        assert reaper_job.func_name == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
+        assert reaper_job.id.startswith("extractions-reaper-")
+        assert reaper_job.description == "Реапер зависших извлечений"
     finally:
         queue.delete(delete_jobs=True)
         connection.close()

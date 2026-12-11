@@ -287,12 +287,17 @@ def ensure_reaper_scheduled(
     name: str | None = None,
     delay: float | None = None,
     func: str = REAPER_JOB_FUNCTION,
+    description: str = "Реапер зависших проверок",
+    job_id_prefix: str = "checks-reaper-",
 ) -> Job | None:
     """Гарантирует ровно одну отложенную задачу реапера `func` в очереди.
 
     Планировщик RQ переносит отложенные задания в очередь, а сама задача
     реапера вызывает эту функцию после работы. Если цепочка уже существует
     (например, воркер перезапустили), второе задание не создаётся.
+
+    :param description: описание задания, видимое в очереди и логах.
+    :param job_id_prefix: префикс ``job_id`` новой задачи цепочки.
     """
     target = queue or get_queue(connection=connection, url=url, name=name)
     try:
@@ -318,6 +323,8 @@ def ensure_reaper_scheduled(
         url=url,
         delay=delay,
         func=func,
+        description=description,
+        job_id_prefix=job_id_prefix,
     )
 
 
@@ -360,6 +367,8 @@ def ensure_extraction_reaper_scheduled(
         name=name,
         delay=delay,
         func=EXTRACTION_REAPER_JOB_FUNCTION,
+        description="Реапер зависших извлечений",
+        job_id_prefix="extractions-reaper-",
     )
 
 
