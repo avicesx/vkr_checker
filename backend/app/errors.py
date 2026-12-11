@@ -146,6 +146,29 @@ ERROR_SPECS: dict[str, ErrorSpec] = {
         next_step="Сообщите администратору код ошибки ruleset_error.",
         retryable=True,
     ),
+    "guideline_not_recognized": ErrorSpec(
+        code="guideline_not_recognized",
+        message=(
+            "Методичку не удалось распознать: не найден ни один раздел с "
+            "правилами. Проверьте файл и загрузите методичку снова."
+        ),
+        next_step=(
+            "Убедитесь, что в документе есть разделы с требованиями к "
+            "оформлению; при необходимости загрузите другую методичку."
+        ),
+    ),
+    "extraction_unavailable": ErrorSpec(
+        code="extraction_unavailable",
+        message=(
+            "Сервис извлечения правил временно недоступен. Попробуйте "
+            "повторить извлечение немного позже."
+        ),
+        next_step=(
+            "Подождите несколько минут и повторите извлечение; если ошибка "
+            "повторится, обратитесь к администратору."
+        ),
+        retryable=True,
+    ),
     "report_error": ErrorSpec(
         code="report_error",
         message=(

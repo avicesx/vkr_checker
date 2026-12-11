@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 BASELINE_REVISION = "95f6b91fcc64"
-HEAD_REVISION = "b7e2d4c9f1a3"
+HEAD_REVISION = "c9d4e8a72f10"
 
 BASELINE_UPLOAD_CHECK_COLUMNS = [
     "id",

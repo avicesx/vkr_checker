@@ -8,6 +8,7 @@ from .rule import Rule
 from .check import Check
 from .violation import Violation
 from .uploaded_check import UploadedCheck
+from .extraction_job import ExtractionJob
 from .finding import Finding
 
 __all__ = [
@@ -21,5 +22,6 @@ __all__ = [
     "Check",
     "Violation",
     "UploadedCheck",
+    "ExtractionJob",
     "Finding",
 ]

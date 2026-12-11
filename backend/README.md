@@ -51,7 +51,8 @@ API сразу создаёт строку в `queued`. Русские подп�
 У `failed`-проверки есть `error_code` и понятный пользователю
 `error_message`; для известного кода API также отдаёт `error_next_step` —
 что делать дальше. Тексты живут в каталоге `app/errors.py`, технические
-подробности исключения и пути остаются только в логах.
+подробности исключения и пути остаются только в логах. Те же поля и русские
+подписи статусов использует извлечение правил из методички.
 
 | Код | Когда возникает |
 | --- | --- |
@@ -62,7 +63,9 @@ API сразу создаёт строку в `queued`. Русские подп�
 | `conversion_error` | `.doc`/`.odt` не сконвертировался в `.docx` |
 | `timeout` | проверка не уложилась в `PROCESSING_TIMEOUT` |
 | `storage_error` | не удалось прочитать или записать файлы |
-| `queue_unavailable` | Redis недоступен, проверка не поставлена в очередь (HTTP 503) |
+| `queue_unavailable` | Redis недоступен, задача не поставлена в очередь (HTTP 503) |
+| `guideline_not_recognized` | в методичке не найден ни один раздел с правилами |
+| `extraction_unavailable` | сервис извлечения правил временно недоступен |
 
 ### Локально
 
@@ -93,6 +96,8 @@ python -m app.rq_worker
 | `DATABASE_URL` | — (обязательна) | Подключение к PostgreSQL |
 | `REDIS_URL` | `redis://localhost:6379/0` | Подключение к Redis с очередью |
 | `RQ_QUEUE_NAME` | `checks` | Имя очереди RQ |
+| `RQ_EXTRACTION_QUEUE_NAME` | `extractions` | Имя очереди RQ для извлечения правил |
+| `EXTRACTION_TIMEOUT` | `10800` | Таймаут задачи извлечения правил, секунды (3 часа) |
 | `UPLOAD_STORAGE_DIR` | `data/checks` | Корень хранилища документов и результатов |
 | `PROCESSING_TIMEOUT` | `600` | Жёсткий таймаут задачи RQ и порог зависания, секунды |
 | `CHECK_TIMEOUT` | `300` | Ориентир для предупреждения о долгой проверке, секунды |
@@ -109,6 +114,13 @@ python -m app.rq_worker
 задача становится `failed` с кодом из результата; если пайплайн бросил
 исключение, воркер пишет `failed` с `error_code`/`error_message` из
 `app.errors` и перебрасывает исключение, чтобы RQ запланировал повтор.
+
+Извлечение правил из методички (`POST /api/v1/extractions`) ставится в
+очередь `extractions` с `job_id = extraction_id` и таймаутом
+`EXTRACTION_TIMEOUT`; повторов у этой задачи нет, а терминальная ошибка
+фиксируется колбэком `app.extraction_jobs.mark_extraction_failure`. Файлы
+извлечения лежат в `<UPLOAD_STORAGE_DIR>/extractions/<id>/`:
+`guidelines.<ext>` — методичка, `result.json` — готовый набор правил.
 
 `CHECK_TIMEOUT` не прерывает уже начатую проверку, а только отмечает в логе
 превышение ориентира. `PROCESSING_TIMEOUT` — это и `job_timeout` задачи RQ,

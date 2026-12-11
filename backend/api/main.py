@@ -10,7 +10,7 @@ from typing import Annotated, Any, AsyncIterator
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -20,7 +20,12 @@ from app.errors import QUEUE_UNAVAILABLE_CODE, QUEUE_UNAVAILABLE_MESSAGE
 from app.logging_config import configure_logging
 
 from .admin import router as admin_router
-from .models import CheckResponse, ErrorResponse
+from .extraction_store import (
+    ExtractionNotFoundError,
+    ExtractionNotReadyError,
+    ExtractionStore,
+)
+from .models import CheckResponse, ErrorResponse, ExtractionResponse
 from .storage import CheckNotFoundError, CheckNotReadyError, CheckStore
 
 MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
@@ -40,6 +45,13 @@ def _default_enqueuer(check_id: str) -> None:
     from app.rq_queue import enqueue_check
 
     enqueue_check(check_id)
+
+
+def _default_extraction_enqueuer(extraction_id: str) -> None:
+    """Ставит извлечение правил в RQ-очередь (ленивый импорт — см. выше)."""
+    from app.rq_queue import enqueue_extraction
+
+    enqueue_extraction(extraction_id)
 
 
 def _media_type_for(path: Path) -> str:
@@ -183,12 +195,16 @@ def create_app(
     admin_token: str | None = None,
     allowed_origins: list[str] | None = None,
     enqueuer: Any | None = None,
+    extraction_enqueuer: Any | None = None,
 ) -> FastAPI:
     """Создаёт API-приложение с конфигурацией PostgreSQL и административного API.
 
     :param enqueuer: функция постановки проверки в очередь; по умолчанию —
         ``app.rq_queue.enqueue_check``. Тесты передают свой enqueuer, чтобы не
         требовать Redis для контрактных проверок API.
+    :param extraction_enqueuer: функция постановки извлечения правил в очередь
+        ``extractions``; по умолчанию — ``app.rq_queue.enqueue_extraction``.
+        Тесты так же подменяют её, чтобы не требовать Redis.
     """
     configured_storage = (
         storage_dir
@@ -207,6 +223,11 @@ def create_app(
         if engine is not None and session_factory is not None
         else None
     )
+    extraction_store = (
+        ExtractionStore(configured_storage, session_factory)
+        if session_factory is not None
+        else None
+    )
     configured_admin_token = admin_token or os.environ.get("ADMIN_TOKEN")
     origins = allowed_origins or [
         origin.strip()
@@ -222,6 +243,8 @@ def create_app(
             raise RuntimeError("Для запуска API задайте переменную DATABASE_URL")
         configure_logging()
         store.initialize()
+        if extraction_store is not None:
+            extraction_store.initialize()
         try:
             yield
         finally:
@@ -238,9 +261,13 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.check_store = store
+    application.state.extraction_store = extraction_store
     application.state.session_factory = session_factory
     application.state.admin_token = configured_admin_token
     application.state.enqueuer = enqueuer or _default_enqueuer
+    application.state.extraction_enqueuer = (
+        extraction_enqueuer or _default_extraction_enqueuer
+    )
 
     if origins:
         application.add_middleware(
@@ -358,6 +385,147 @@ def create_app(
                 detail=QUEUE_UNAVAILABLE_MESSAGE,
             ) from exc
         return check
+
+    @application.post(
+        "/api/v1/extractions",
+        response_model=ExtractionResponse,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Извлечение правил"],
+        summary="Загрузить методичку и поставить извлечение правил в очередь",
+        responses={
+            400: {"model": ErrorResponse, "description": "Файл пуст"},
+            413: {"model": ErrorResponse, "description": "Размер файла превышает 20 МиБ"},
+            415: {"model": ErrorResponse, "description": "Неподдерживаемый или некорректный файл"},
+            503: {"model": ErrorResponse, "description": "Хранилище или очередь Redis недоступны"},
+        },
+    )
+    async def create_extraction(
+        guidelines: Annotated[
+            UploadFile,
+            File(description="Методичка в формате DOCX или PDF; не более 20 МиБ"),
+        ],
+        model: Annotated[
+            str | None,
+            Form(
+                description=(
+                    "Необязательное имя модели Ollama для извлечения правил; "
+                    "если не задано, воркер берёт OLLAMA_MODEL"
+                )
+            ),
+        ] = None,
+    ) -> ExtractionResponse:
+        """сохраняет методичку и ставит извлечение правил в очередь со статусом queued"""
+        content = await _read_limited(guidelines, "guidelines")
+        if guidelines.filename and Path(guidelines.filename).suffix.lower() == ".pdf":
+            filename = _validate_pdf(guidelines.filename, content)
+        else:
+            filename = _validate_docx(guidelines.filename, content, "guidelines")
+
+        if extraction_store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        extraction = await run_in_threadpool(
+            extraction_store.create_extraction, filename, content, model
+        )
+        # Строка уже в queued: если Redis недоступен, помечаем её failed,
+        # чтобы извлечение не осталось навсегда «в очереди», и отвечаем 503.
+        try:
+            await run_in_threadpool(
+                application.state.extraction_enqueuer, str(extraction.id)
+            )
+        except Exception as exc:  # noqa: BLE001 — любой сбой постановки = 503
+            logger.warning(
+                "Не удалось поставить извлечение правила %s в очередь: %s",
+                extraction.id,
+                exc,
+            )
+            code = getattr(exc, "code", None) or QUEUE_UNAVAILABLE_CODE
+            await run_in_threadpool(
+                extraction_store.mark_enqueue_failed,
+                str(extraction.id),
+                str(code or QUEUE_UNAVAILABLE_CODE),
+                QUEUE_UNAVAILABLE_MESSAGE,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=QUEUE_UNAVAILABLE_MESSAGE,
+            ) from exc
+        return extraction
+
+    @application.get(
+        "/api/v1/extractions/{extraction_id}",
+        response_model=ExtractionResponse,
+        tags=["Извлечение правил"],
+        summary="Получить статус извлечения правил",
+        responses={
+            404: {"model": ErrorResponse, "description": "Извлечение не найдено"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
+        },
+    )
+    async def get_extraction_status(extraction_id: UUID) -> ExtractionResponse:
+        """возвращает статус, подпись статуса, этап и ошибки извлечения"""
+        if extraction_store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        extraction = await run_in_threadpool(
+            extraction_store.get_extraction, str(extraction_id)
+        )
+        if extraction is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Извлечение не найдено",
+            )
+        return extraction
+
+    @application.get(
+        "/api/v1/extractions/{extraction_id}/result",
+        response_class=FileResponse,
+        response_model=None,
+        tags=["Извлечение правил"],
+        summary="Скачать извлечённые правила",
+        responses={
+            200: {
+                "description": "JSON с извлечёнными правилами и метаданными",
+                "content": {"application/json": {"schema": {"type": "string"}}},
+            },
+            404: {
+                "model": ErrorResponse,
+                "description": "Извлечение не найдено или результат ещё не готов",
+            },
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
+        },
+    )
+    async def download_extraction_result(extraction_id: UUID) -> FileResponse:
+        """отдаёт result.json извлечения, пока файла нет — 404"""
+        if extraction_store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        try:
+            path, filename = await run_in_threadpool(
+                extraction_store.read_result, str(extraction_id)
+            )
+        except ExtractionNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Извлечение не найдено",
+            ) from exc
+        except ExtractionNotReadyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Результат извлечения ещё не готов",
+            ) from exc
+        return FileResponse(
+            path,
+            media_type="application/json; charset=utf-8",
+            filename=filename,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @application.get(
         "/api/v1/checks/{check_id}",
