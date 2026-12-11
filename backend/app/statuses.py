@@ -92,19 +92,6 @@ def attempts_word(count: int) -> str:
     return "попыток"
 
 
-def timeout_error_message(
-    timeout: float = DEFAULT_PROCESSING_TIMEOUT,
-    attempts: int = MAX_ATTEMPTS,
-) -> str:
-    """Текст терминальной ошибки для задачи, зависшей в ``processing``."""
-    seconds = int(round(timeout))
-    return (
-        "Проверка заняла слишком много времени: обработка не завершилась за "
-        f"{seconds} с и исчерпала {attempts} {attempts_word(attempts)}. "
-        "Попробуйте отправить документ ещё раз."
-    )
-
-
 def reaper_timeout_message(
     timeout: float = DEFAULT_PROCESSING_TIMEOUT,
     attempts: int = 1,

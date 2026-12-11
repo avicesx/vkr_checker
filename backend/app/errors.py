@@ -369,12 +369,21 @@ def _classify_single(exc: BaseException, suffix: str) -> ErrorSpec:
 
 
 def failure_details(exc: BaseException) -> tuple[str, str]:
-    """Возвращает код и текст ошибки пайплайна для терминального ``failed``."""
+    """Возвращает код и человеческий текст ошибки для терминального ``failed``.
+
+    В ``error_message`` никогда не попадают ``str(exc)`` и трейсбек: только
+    явный человеческий ``error_message`` исключения (если он есть) или текст
+    каталога для кода. Технические подробности пишет в лог вызывающая сторона
+    вместе с ``check_id``.
+    """
     code = getattr(exc, "error_code", None) or getattr(exc, "code", None)
-    message = getattr(exc, "error_message", None) or str(exc) or exc.__class__.__name__
     if not code:
         code = "pipeline_unavailable" if isinstance(exc, ImportError) else "internal_error"
-    return str(code), str(message)
+    resolved_code = str(code)
+    explicit_message = getattr(exc, "error_message", None)
+    if explicit_message:
+        return resolved_code, str(explicit_message)
+    return resolved_code, error_message(resolved_code)
 
 
 def sanitize_failure_message(

@@ -35,7 +35,11 @@ from sqlalchemy.exc import ProgrammingError
 
 from app import jobs, rq_worker, statuses
 from app.database import create_database_engine, create_session_factory
-from app.errors import QUEUE_UNAVAILABLE_MESSAGE, QueueUnavailableError
+from app.errors import (
+    QUEUE_UNAVAILABLE_MESSAGE,
+    QueueUnavailableError,
+    error_message,
+)
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
 from app.rq_queue import create_connection, enqueue_check, schedule_reaper
@@ -278,12 +282,12 @@ def test_worker_runs_job_to_completed(
 def test_failed_pipeline_marks_failed_and_schedules_retry(
     job_env, engine, checks_queue: Queue, monkeypatch
 ) -> None:
-    """Исключение помечает failed с кодом и оставляет повтор RQ."""
+    """Исключение помечает failed человеческим текстом и оставляет повтор RQ."""
     check_id = _insert_check(engine)
     enqueue_check(check_id, queue=checks_queue)
 
     def broken(check_id, factory, storage_dir, *, expected_attempt):
-        raise ValueError(r"не удалось открыть C:\Users\secret\thesis.docx")
+        raise ValueError(r"не удалось открыть C:\\Users\\secret\\thesis.docx")
 
     monkeypatch.setattr(jobs, "_run_pipeline", broken)
     _run_worker(checks_queue)
@@ -291,7 +295,8 @@ def test_failed_pipeline_marks_failed_and_schedules_retry(
     row = _row(engine, check_id)
     assert row["status"] == statuses.STATUS_FAILED
     assert row["error_code"] == "internal_error"
-    assert row["error_message"] and "thesis.docx" in row["error_message"]
+    assert row["error_message"] == error_message("internal_error")
+    assert "thesis.docx" not in row["error_message"]
     assert "C:\\Users" not in row["error_message"]
     assert row["finished_at"] is not None
     assert row["attempts"] == 1
@@ -532,13 +537,93 @@ def test_retries_are_exhausted_after_three_attempts(
     assert row["status"] == statuses.STATUS_FAILED
     assert row["error_code"] == "internal_error"
     assert row["attempts"] == 3
-    assert "стабильный сбой" in (row["error_message"] or "")
+    assert row["error_message"] == error_message("internal_error")
+    assert "стабильный сбой" not in (row["error_message"] or "")
     assert attempts_seen == [1, 2, 3]
     job = Job.fetch(check_id, connection=checks_queue.connection)
     assert job.get_status() == JobStatus.FAILED
     assert not job.retries_left
 
     # Третья попытка закрыла строку, и в отложенной очереди ничего не осталось.
+    assert check_id not in ScheduledJobRegistry(queue=checks_queue)
+
+
+def test_queue_unavailable_is_retried_and_completes(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """Retryable queue_unavailable по-прежнему уходит в повтор и доходит до completed."""
+    check_id = _insert_check(engine)
+    enqueue_check(
+        check_id,
+        queue=checks_queue,
+        retry=Retry(max=2, interval=[1, 1]),
+    )
+    attempts_seen: list[int] = []
+
+    def flaky(check_id, factory, storage_dir, *, expected_attempt):
+        attempts_seen.append(expected_attempt)
+        if expected_attempt == 1:
+            raise QueueUnavailableError("Redis connection refused: 127.0.0.1:6379")
+        return _completed_runner(
+            check_id, factory, storage_dir, expected_attempt=expected_attempt
+        )
+
+    monkeypatch.setattr(jobs, "_run_pipeline", flaky)
+
+    _run_worker(checks_queue, with_scheduler=True)
+    first = _row(engine, check_id)
+    assert first["status"] == statuses.STATUS_FAILED
+    assert first["error_code"] == "queue_unavailable"
+    assert first["error_message"] == QUEUE_UNAVAILABLE_MESSAGE
+    assert first["attempts"] == 1
+    job = Job.fetch(check_id, connection=checks_queue.connection)
+    assert job.get_status() == JobStatus.SCHEDULED
+    assert job.retries_left == 1
+
+    time.sleep(1.3)
+    _run_worker(checks_queue, with_scheduler=True)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_COMPLETED
+    assert row["attempts"] == 2
+    assert attempts_seen == [1, 2]
+
+
+def test_permanent_failure_is_not_retried(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """Неретраибельный corrupted_docx: attempts=1, failed, RQ не повторяет."""
+
+    class CorruptedDocumentError(Exception):
+        error_code = "corrupted_docx"
+        error_message = "Файл повреждён или это не .docx. Пересохраните документ и загрузите снова."
+
+    def broken(check_id, factory, storage_dir, *, expected_attempt):
+        raise CorruptedDocumentError(
+            "BadZipFile SECRET-TECH-DETAIL: /srv/private/thesis.docx"
+        )
+
+    check_id = _insert_check(engine)
+    enqueue_check(
+        check_id,
+        queue=checks_queue,
+        retry=Retry(max=2, interval=[1, 1]),
+    )
+    monkeypatch.setattr(jobs, "_run_pipeline", broken)
+
+    _run_worker(checks_queue, with_scheduler=True)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == "corrupted_docx"
+    assert row["error_message"] == error_message("corrupted_docx")
+    assert "SECRET-TECH-DETAIL" not in (row["error_message"] or "")
+    assert row["attempts"] == 1
+    assert row["finished_at"] is not None
+
+    job = Job.fetch(check_id, connection=checks_queue.connection)
+    assert job.get_status() == JobStatus.FINISHED
+    assert job.retries_left == 2
     assert check_id not in ScheduledJobRegistry(queue=checks_queue)
 
 

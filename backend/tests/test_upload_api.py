@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 
 from api.main import MAX_FILE_SIZE_BYTES, create_app
 from app import jobs
+from app.database import create_database_engine, create_session_factory
+from app.errors import error_message
 from app.models import UploadedCheck
 
 OLE_COMPOUND_FILE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -666,3 +668,47 @@ def test_api_can_save_and_read_checks_in_postgresql(tmp_path: Path) -> None:
 
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "queued"
+
+
+def test_internal_error_message_hides_technical_details(tmp_path: Path) -> None:
+    """В API уходит человеческий текст каталога, а не str(exc) исключения."""
+    marker = "SECRET-INTERNAL-MARKER-7742"
+    storage_dir = tmp_path / "internal-store"
+    database_url = _database_url()
+
+    def boom(check_id, factory, storage, *, expected_attempt):
+        raise RuntimeError(f"{marker}: /srv/private/pipeline.py")
+
+    with TestClient(
+        create_app(
+            storage_dir,
+            database_url=database_url,
+            admin_token="test-admin-token",
+            enqueuer=lambda check_id: None,
+        )
+    ) as client:
+        created = client.post("/api/v1/checks", files=_upload_files()).json()
+        engine = create_database_engine(database_url)
+        factory = create_session_factory(engine)
+        original = jobs._run_pipeline
+        jobs._run_pipeline = boom
+        try:
+            # internal_error ретраибелен: исключение по-прежнему уходит в RQ.
+            with pytest.raises(RuntimeError, match=marker):
+                jobs.run_check_job(
+                    created["id"],
+                    session_factory=factory,
+                    storage_dir=storage_dir,
+                )
+        finally:
+            jobs._run_pipeline = original
+            engine.dispose()
+
+        response = client.get(f"/api/v1/checks/{created['id']}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "failed"
+    assert body["error_code"] == "internal_error"
+    assert body["error_message"] == error_message("internal_error")
+    assert marker not in response.text

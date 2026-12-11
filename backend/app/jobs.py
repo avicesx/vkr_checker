@@ -33,6 +33,7 @@ from .database import create_database_engine, create_session_factory
 from .errors import (
     CheckNotFoundError,
     OwnershipLostError,
+    error_retryable,
     failure_details,
     sanitize_failure_message,
 )
@@ -446,6 +447,7 @@ def run_check_job(
     except Exception as exc:
         code, message = failure_details(exc)
         safe_message = sanitize_failure_message(message, storage_dir=storage)
+        retryable = error_retryable(code)
         with factory.begin() as session:
             marked = mark_failed(
                 session,
@@ -455,11 +457,12 @@ def run_check_job(
                 expected_attempt=attempts,
             )
         LOGGER.exception(
-            "Проверка %s: попытка %s завершилась ошибкой %s%s; RQ повторит задачу",
+            "Проверка %s: попытка %s завершилась ошибкой %s%s; %s",
             check_id,
             attempts,
             code,
             "" if marked else " (строка уже принадлежит другой попытке)",
+            "RQ повторит задачу" if retryable else "повтор не нужен: ошибка постоянная",
             extra={
                 "check_id": check_id,
                 "stage": "error",
@@ -468,6 +471,16 @@ def run_check_job(
                 "status": statuses.STATUS_FAILED,
             },
         )
+        if not retryable:
+            # Неретраибельная ошибка (например, corrupted_docx): строка уже
+            # терминально failed, поэтому не отдаём исключение RQ — иначе он
+            # сделает две лишние попытки, которые ничего не изменят.
+            return {
+                "check_id": check_id,
+                "status": statuses.STATUS_FAILED,
+                "attempts": attempts,
+                "error_code": code,
+            }
         raise
 
     status = str(getattr(result, "status", statuses.STATUS_COMPLETED))

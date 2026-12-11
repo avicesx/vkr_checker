@@ -159,12 +159,35 @@ def test_status_labels_are_russian(
     assert statuses.status_label(value) == expected_label
 
 
-def test_timeout_message_is_human_readable() -> None:
-    """Текст таймаута объясняет причину и что делать, но не светит детали."""
-    message = statuses.timeout_error_message(600, 3)
-    assert "Проверка заняла слишком много времени" in message
+def test_reaper_timeout_message_is_human_readable() -> None:
+    """Текст терминального таймаута объясняет причину и не светит детали."""
+    message = statuses.reaper_timeout_message(600, 1)
+    assert "Проверка зависла в работе" in message
     assert "600" in message
-    assert "Попробуйте отправить документ ещё раз" in message
+    assert "timeout" in message
+
+
+def test_failure_details_returns_catalog_text_not_exception_text() -> None:
+    """Непредвиденное исключение не протекает в error_message: только каталог."""
+    exc = RuntimeError("SECRET-MARKER-42: /srv/private/pipeline.py")
+    code, message = errors.failure_details(exc)
+
+    assert code == "internal_error"
+    assert message == errors.error_message("internal_error")
+    assert "SECRET-MARKER" not in message
+
+
+def test_failure_details_keeps_human_message_of_classified_error() -> None:
+    """Явный человеческий error_message классифицированной ошибки сохраняется."""
+
+    class DocumentError(RuntimeError):
+        error_code = "corrupted_docx"
+        error_message = "Файл повреждён. Пересохраните документ."
+
+    code, message = errors.failure_details(DocumentError("BadZipFile: tech detail"))
+
+    assert code == "corrupted_docx"
+    assert message == "Файл повреждён. Пересохраните документ."
 
 
 def test_json_formatter_keeps_structured_fields() -> None:
