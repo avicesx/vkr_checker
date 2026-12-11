@@ -792,9 +792,13 @@ def test_worker_reaps_extractions_on_start(
 
 
 def test_ensure_extraction_reaper_chain_is_labelled(
+    database_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ensure-цепочка реапера извлечений получает свой job_id, описание и живёт дальше."""
+    # Выполнение звена реапера открывает БД через DATABASE_URL: без него
+    # Job.perform() падал бы RuntimeError, а не проверял цепочку.
+    monkeypatch.setenv("DATABASE_URL", database_url)
     redis_url = os.environ.get("REDIS_TEST_URL")
     if not redis_url:
         pytest.skip("Для проверки реапера задайте REDIS_TEST_URL")
@@ -839,6 +843,7 @@ def test_ensure_extraction_reaper_chain_is_labelled(
         assert successor.description == "Реапер зависших извлечений"
         assert successor.func_name == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
     finally:
+        dispose_engines()
         queue.delete(delete_jobs=True)
         connection.close()
 
