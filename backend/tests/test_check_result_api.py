@@ -190,11 +190,39 @@ def test_result_endpoints_return_conflict_until_completed(
         assert status_response.status_code == 200
         assert status_response.json()["status"] == check_status
         assert status_response.json()["result_available"] is False
+        assert status_response.json()["retryable"] is False
 
     assert report_response.status_code == 409
     assert report_response.json() == {"detail": "Результат проверки ещё не готов"}
     assert annotated_response.status_code == 409
     assert annotated_response.json() == {"detail": "Результат проверки ещё не готов"}
+
+
+@pytest.mark.parametrize(
+    ("error_code", "expected"),
+    [("timeout", True), ("corrupted_docx", False)],
+)
+def test_failed_check_exposes_retryable_flag(
+    tmp_path: Path,
+    error_code: str,
+    expected: bool,
+) -> None:
+    """retryable отличает временный сбой от ошибки в самом документе"""
+    with _client(tmp_path) as client:
+        created = _upload(client)
+        _set_check_values(
+            client,
+            created["id"],
+            status="failed",
+            error_code=error_code,
+            error_message="Проверка завершилась с ошибкой",
+        )
+
+        body = client.get(f"/api/v1/checks/{created['id']}").json()
+
+    assert body["status"] == "failed"
+    assert body["error_code"] == error_code
+    assert body["retryable"] is expected
 
 
 def test_processing_check_exposes_current_stage(tmp_path: Path) -> None:

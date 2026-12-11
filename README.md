@@ -23,9 +23,62 @@ Compose публикует PostgreSQL на `localhost:5432`. Если этот �
 порты `5433` или `55432` и отдельную тестовую базу, а не сервер, слушающий
 `5432` по умолчанию.
 
-Фронтенда в репозитории пока нет, поэтому Compose запускает API, воркер
-очереди проверок и базу данных. Как запустить воркер локально и какие
-переменные окружения он читает, описано в [backend/README.md](backend/README.md).
+Фронтенда в репозитории пока нет, поэтому Compose запускает API, PostgreSQL,
+Redis, воркер проверок, воркер извлечения правил и Ollama. Как запустить
+воркеры локально и какие переменные окружения они читают, описано в
+[backend/README.md](backend/README.md).
+
+## Фоновая обработка
+
+Проверки ВКР и извлечение правил из методичек выполняются фоновыми воркерами
+RQ, состояние задач хранится в PostgreSQL. Compose поднимает семь сервисов:
+
+| Сервис | Назначение |
+| --- | --- |
+| `api` | HTTP API, создаёт записи и ставит задачи в Redis |
+| `db` | PostgreSQL: состояние проверок и извлечений |
+| `redis` | очередь RQ `checks` и `extractions` |
+| `worker` | воркер проверок ВКР |
+| `extractor` | воркер извлечения правил (backend + ML, контекст сборки — корень репозитория) |
+| `ollama` + `ollama-init` | локальная LLM и одноразовый `pull` модели `EXTRACTION_MODEL` |
+
+У обеих задач одинаковый набор состояний и русских подписей: `queued` — «в
+очереди», `processing` — «в работе», `completed` — «готово», `failed` —
+«ошибка». Поле `status_label` приходит рядом с машиночитаемым `status`.
+
+Таймауты: проверка — `PROCESSING_TIMEOUT` (600 с, две повторные попытки через
+60 и 180 с исполняет планировщик RQ, после них — терминальный `failed`
+(а при превышении таймаута — `failed/timeout`);
+извлечение — `EXTRACTION_TIMEOUT` (10800 с, без повторов). Зависшие в
+`processing` строки закрывают реаперы: проверки — `app.jobs.reap_stale_checks_job`,
+извлечения — `app.extraction_jobs.reap_stale_extractions_job` (порог строго
+`EXTRACTION_TIMEOUT`, поэтому легитимное трёхчасовое извлечение не трогается).
+Оба запускаются при старте своего воркера и далее раз в `REAPER_INTERVAL`
+секунд; закрытая строка получает `failed/timeout` и повторно в очередь не
+ставится. Ошибки
+отдаются кодом и человеческим текстом: `queue_unavailable` (Redis недоступен,
+HTTP 503), `corrupted_docx`, `encrypted_docx`, `corrupted_pdf`, `parse_error`,
+`conversion_error`, `timeout`, `storage_error`; для извлечения —
+`guideline_not_recognized`, `parse_error`, `encrypted_docx`,
+`extraction_unavailable`, `timeout`. Полные таблицы и подсказки
+`error_next_step` — в [backend/PIPELINE.md](backend/PIPELINE.md).
+
+Логи структурированные: с `LOG_JSON=1` пишутся JSON-строки с `check_id` или
+`extraction_id`, стадией, длительностью и итоговым статусом.
+
+```bash
+docker compose up --build
+docker compose logs -f worker extractor      # обработка задач
+docker compose logs -f ollama ollama-init    # загрузка модели
+
+# Извлечение правил из методички
+curl -f -X POST http://localhost:8000/api/v1/extractions -F 'guidelines=@methodichka.docx'
+curl -f http://localhost:8000/api/v1/extractions/<id>
+curl -f -OJ http://localhost:8000/api/v1/extractions/<id>/result
+```
+
+Подробное описание этапов, файлов и локального запуска без Docker —
+в [backend/PIPELINE.md](backend/PIPELINE.md).
 
 ## Тесты
 

@@ -939,6 +939,216 @@
             }
           },
           "503": {
+            "description": "Хранилище или очередь Redis недоступны",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/extractions": {
+      "post": {
+        "tags": [
+          "Извлечение правил"
+        ],
+        "summary": "Загрузить методичку и поставить извлечение правил в очередь",
+        "description": "сохраняет методичку и ставит извлечение правил в очередь со статусом queued",
+        "operationId": "create_extraction_api_v1_extractions_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_create_extraction_api_v1_extractions_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtractionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Файл пуст",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Размер файла превышает 20 МиБ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Неподдерживаемый или некорректный файл",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Хранилище или очередь Redis недоступны",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/extractions/{extraction_id}": {
+      "get": {
+        "tags": [
+          "Извлечение правил"
+        ],
+        "summary": "Получить статус извлечения правил",
+        "description": "возвращает статус, подпись статуса, этап и ошибки извлечения",
+        "operationId": "get_extraction_status_api_v1_extractions__extraction_id__get",
+        "parameters": [
+          {
+            "name": "extraction_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Extraction Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtractionResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Извлечение не найдено",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Хранилище базы данных не настроено",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/extractions/{extraction_id}/result": {
+      "get": {
+        "tags": [
+          "Извлечение правил"
+        ],
+        "summary": "Скачать извлечённые правила",
+        "description": "отдаёт result.json извлечения, пока файла нет — 404",
+        "operationId": "download_extraction_result_api_v1_extractions__extraction_id__result_get",
+        "parameters": [
+          {
+            "name": "extraction_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Extraction Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON с извлечёнными правилами и метаданными",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Извлечение не найдено или результат ещё не готов",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Хранилище базы данных не настроено",
             "content": {
               "application/json": {
@@ -1338,12 +1548,14 @@
         "properties": {
           "thesis": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Thesis",
             "description": "ВКР в формате DOCX, DOC, ODT или PDF; не более 20 МиБ"
           },
           "guidelines": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Guidelines",
             "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
@@ -1352,6 +1564,7 @@
             "anyOf": [
               {
                 "type": "string",
+                "format": "binary",
                 "contentMediaType": "application/octet-stream"
               },
               {
@@ -1368,6 +1581,34 @@
           "guidelines"
         ],
         "title": "Body_create_check_api_v1_checks_post"
+      },
+      "Body_create_extraction_api_v1_extractions_post": {
+        "properties": {
+          "guidelines": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "Guidelines",
+            "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model",
+            "description": "Необязательное имя модели Ollama для извлечения правил; если не задано, воркер берёт OLLAMA_MODEL"
+          }
+        },
+        "type": "object",
+        "required": [
+          "guidelines"
+        ],
+        "title": "Body_create_extraction_api_v1_extractions_post"
       },
       "BulkApproval": {
         "properties": {
@@ -1395,6 +1636,11 @@
           "status": {
             "$ref": "#/components/schemas/CheckStatus",
             "description": "Текущее состояние. После загрузки задаётся queued; значения processing, completed и failed выставляет фоновый обработчик."
+          },
+          "status_label": {
+            "type": "string",
+            "title": "Status Label",
+            "description": "Русская подпись статуса для показа пользователю: «в очереди», «в работе», «готово» или «ошибка»."
           },
           "created_at": {
             "type": "string",
@@ -1520,7 +1766,25 @@
               }
             ],
             "title": "Error Message",
-            "description": "Текст ошибки обработки для показа пользователю"
+            "description": "Понятный пользователю текст ошибки обработки"
+          },
+          "error_next_step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Next Step",
+            "description": "Что пользователю сделать дальше при этой ошибке. Заполняется по коду ошибки из каталога app.errors."
+          },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable",
+            "description": "Можно ли повторить операцию: True для временных ошибок (таймаут, недоступность очереди или сервиса), False для ошибок в документе. Для незавершённых проверок — False.",
+            "default": false
           },
           "queued_at": {
             "anyOf": [
@@ -1566,6 +1830,7 @@
         "required": [
           "id",
           "status",
+          "status_label",
           "created_at"
         ],
         "title": "CheckResponse",
@@ -1579,7 +1844,9 @@
             "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
             "queued_at": "2026-11-06T07:00:00Z",
             "result_available": false,
+            "retryable": false,
             "status": "queued",
+            "status_label": "в очереди",
             "total_findings": 0,
             "unchecked_count": 0,
             "warning_count": 0
@@ -1589,7 +1856,6 @@
       "CheckStatus": {
         "type": "string",
         "enum": [
-          "uploaded",
           "queued",
           "processing",
           "completed",
@@ -1612,6 +1878,195 @@
         ],
         "title": "ErrorResponse",
         "description": "описание ошибки, возвращаемой эндпоинтом"
+      },
+      "ExtractionResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id",
+            "description": "Уникальный идентификатор извлечения правил"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckStatus",
+            "description": "Текущее состояние: queued, processing, completed или failed. После загрузки задаётся queued; остальные значения выставляет фоновый воркер извлечения."
+          },
+          "status_label": {
+            "type": "string",
+            "title": "Status Label",
+            "description": "Русская подпись статуса для показа пользователю: «в очереди», «в работе», «готово» или «ошибка»."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Время создания извлечения в UTC"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage",
+            "description": "Текущий этап извлечения: parse, extract или save. Заполняется воркером по ходу обработки."
+          },
+          "attempts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempts",
+            "description": "Сколько раз воркер брал извлечение в работу"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model",
+            "description": "Модель Ollama, выбранная для извлечения правил"
+          },
+          "rules_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rules Count",
+            "description": "Сколько правил извлечено из методички"
+          },
+          "result_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Available",
+            "description": "True, когда result.json готов и его можно скачать"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code",
+            "description": "Машиночитаемый код ошибки извлечения"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message",
+            "description": "Понятный пользователю текст ошибки извлечения"
+          },
+          "error_next_step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Next Step",
+            "description": "Что пользователю сделать дальше при этой ошибке. Заполняется по коду ошибки из каталога app.errors."
+          },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable",
+            "description": "Можно ли повторить извлечение: True для временных ошибок (таймаут, недоступность сервиса извлечения), False для ошибок в методичке. Для незавершённых извлечений — False.",
+            "default": false
+          },
+          "queued_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queued At",
+            "description": "Время постановки извлечения в очередь в UTC"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At",
+            "description": "Время начала обработки воркером в UTC"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At",
+            "description": "Время завершения извлечения в UTC"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "status_label",
+          "created_at"
+        ],
+        "title": "ExtractionResponse",
+        "description": "Состояние фонового извлечения правил из методички.\n\nСтатусы и русские подписи те же, что у проверки ВКР: запись создаётся в\n``queued``, воркер переводит её в ``processing`` и затем в\n``completed``/``failed``. Пока извлечение не завершено, ``result_available``\nравно ``False``, а ``GET /extractions/{id}/result`` отвечает 404.",
+        "examples": [
+          {
+            "attempts": 0,
+            "created_at": "2026-12-11T09:00:00Z",
+            "id": "d2c4f0a1-5b6e-4a7c-9d31-0e2f7a8b4c11",
+            "model": "qwen3.5:4b",
+            "queued_at": "2026-12-11T09:00:00Z",
+            "result_available": false,
+            "retryable": false,
+            "rules_count": 0,
+            "status": "queued",
+            "status_label": "в очереди"
+          }
+        ]
       },
       "HTTPValidationError": {
         "properties": {

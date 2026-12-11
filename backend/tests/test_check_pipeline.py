@@ -27,7 +27,7 @@ from sqlalchemy.exc import ProgrammingError
 import services.check_pipeline as check_pipeline
 from annotation.models import AnnotationError
 from api.storage import CheckStore
-from app import queue
+from app import jobs
 from app.artifact_names import user_report_filename
 from app.database import create_database_engine, create_session_factory
 from app.migrations import apply_migrations
@@ -389,7 +389,7 @@ def test_rerun_does_not_duplicate_findings(pipeline_db, tmp_path: Path) -> None:
 
 
 def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> None:
-    """Зависшую задачу перехватывает второй исполнитель, первый получает отказ."""
+    """Упавшая попытка не перезаписывает итог новой: fencing по attempts."""
     _engine, session_factory = pipeline_db
     source = MANUAL_TEST_DIR / DOCUMENTS["doc3"][0]
     if not source.is_file():
@@ -398,31 +398,26 @@ def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> N
     check_id = _new_check(session_factory, storage_dir, source)
 
     with session_factory.begin() as session:
-        first = queue.claim_next(session)
-    assert first is not None and first.attempts == 1
+        first = jobs.start_attempt(session, check_id, timeout=600)
+    assert first == 1
 
     with session_factory.begin() as session:
-        check = session.get(UploadedCheck, check_id)
-        assert check is not None
-        check.started_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+        jobs.mark_failed(
+            session,
+            check_id,
+            "internal_error",
+            "первая попытка упала",
+            expected_attempt=first,
+        )
     with session_factory.begin() as session:
-        recovery = queue.requeue_stale(session, timedelta(minutes=10))
-    assert recovery.requeued == (check_id,)
-
-    # Снимаем паузу повтора, чтобы второй захват состоялся сразу.
-    with session_factory.begin() as session:
-        check = session.get(UploadedCheck, check_id)
-        assert check is not None
-        check.next_attempt_at = datetime.now(timezone.utc)
-    with session_factory.begin() as session:
-        second = queue.claim_next(session)
-    assert second is not None and second.attempts == 2
+        second = jobs.start_attempt(session, check_id, timeout=600)
+    assert second == 2
 
     winner = run_check(
         check_id,
         session_factory,
         storage_dir,
-        expected_attempt=second.attempts,
+        expected_attempt=second,
     )
     assert winner.status == "completed"
 
@@ -438,7 +433,7 @@ def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> N
             check_id,
             session_factory,
             storage_dir,
-            expected_attempt=first.attempts,
+            expected_attempt=first,
         )
 
     state = _check_state(session_factory, check_id)
@@ -472,8 +467,8 @@ def test_ownership_lost_before_publication_keeps_target(
     check_id = _new_check(session_factory, storage_dir, source)
 
     with session_factory.begin() as session:
-        claimed = queue.claim_next(session)
-    assert claimed is not None and claimed.attempts == 1
+        claimed = jobs.start_attempt(session, check_id, timeout=600)
+    assert claimed == 1
 
     final_dir = _results_dir(storage_dir, check_id)
     final_dir.mkdir(parents=True)
@@ -498,7 +493,7 @@ def test_ownership_lost_before_publication_keeps_target(
             check_id,
             session_factory,
             storage_dir,
-            expected_attempt=claimed.attempts,
+            expected_attempt=claimed,
         )
 
     assert sentinel.read_bytes() == b"winner-artifact"
@@ -506,7 +501,7 @@ def test_ownership_lost_before_publication_keeps_target(
     assert _findings(session_factory, check_id) == []
     state = _check_state(session_factory, check_id)
     assert state.status == "processing"
-    assert state.attempts == claimed.attempts + 1
+    assert state.attempts == claimed + 1
     staging = [
         item
         for item in (storage_dir / "results").iterdir()
@@ -516,16 +511,26 @@ def test_ownership_lost_before_publication_keeps_target(
 
 
 @pytest.mark.parametrize(
-    ("filename", "payload"),
+    ("filename", "payload", "expected_code", "expected_fragment"),
     [
-        ("empty.docx", b""),
-        ("broken.docx", b"this is definitely not a docx package"),
+        ("empty.docx", b"", "parse_error", "пуст"),
+        (
+            "broken.docx",
+            b"this is definitely not a docx package",
+            "corrupted_docx",
+            "Файл повреждён или это не .docx. Пересохраните документ и загрузите снова.",
+        ),
     ],
 )
-def test_broken_file_fails_as_parse_error(
-    pipeline_db, tmp_path: Path, filename: str, payload: bytes
+def test_broken_file_fails_with_human_error(
+    pipeline_db,
+    tmp_path: Path,
+    filename: str,
+    payload: bytes,
+    expected_code: str,
+    expected_fragment: str,
 ) -> None:
-    """Пустой или битый файл даёт failed/parse_error без артефактов и находок."""
+    """Пустой файл и битый DOCX получают разные понятные коды и тексты."""
     _engine, session_factory = pipeline_db
     source = tmp_path / filename
     source.write_bytes(payload)
@@ -535,14 +540,19 @@ def test_broken_file_fails_as_parse_error(
     result = run_check(check_id, session_factory, storage_dir)
 
     assert result.status == "failed"
-    assert result.error_code == "parse_error"
-    assert result.error_message and result.error_message.strip()
+    assert result.error_code == expected_code
+    message = result.error_message or ""
+    assert expected_fragment in message
+    # Технические подробности исключения остаются в логах, а не в API-поле.
+    assert "zip" not in message.lower()
+    assert "BadZipFile" not in message
     assert result.total_findings == 0 and result.findings_saved == 0
     assert result.report_path is None and result.annotated_path is None
 
     state = _check_state(session_factory, check_id)
     assert state.status == "failed"
-    assert state.error_code == "parse_error"
+    assert state.error_code == expected_code
+    assert state.error_message == message
     assert state.stage == "parse"
     assert state.total_findings == 0
     assert state.report_path is None and state.annotated_path is None
@@ -725,10 +735,10 @@ def test_broken_pdf_error_message_hides_paths(pipeline_db, tmp_path: Path) -> No
     result = run_check(check_id, session_factory, storage_dir)
 
     assert result.status == "failed"
-    assert result.error_code == "parse_error"
+    assert result.error_code == "corrupted_pdf"
     message = result.error_message or ""
     assert message.strip()
-    assert "Не удалось открыть PDF" in message
+    assert "PDF повреждён или не является корректным PDF" in message
     assert "C:\\" not in message
     assert str(source) not in message
     assert str(storage_dir) not in message

@@ -1,0 +1,36 @@
+# Образ воркера извлечения правил из методичек.
+#
+# Контекст сборки — корень репозитория (compose: context: .), потому что воркеру
+# нужны и backend, и ML-конвейер. API и воркер проверок продолжают собираться из
+# backend/Dockerfile с контекстом ./backend: их образ не тянет ML и Ollama.
+#
+# LibreOffice здесь не нужен: извлечение правил не конвертирует .doc/.odt, а
+# читает DOCX/PDF напрямую. Пакет `ollama` тоже не нужен — клиент извлечения
+# ходит в API по HTTP (см. extraction/ml_adapter.py).
+FROM python:3.14-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/ML \
+    UPLOAD_STORAGE_DIR=/app/data/uploads \
+    EXTRACTION_MODEL=qwen3.5:4b \
+    OLLAMA_BASE_URL=http://ollama:11434
+
+WORKDIR /app
+
+COPY backend/requirements.txt /app/requirements.txt
+RUN python -m pip install --no-cache-dir -r /app/requirements.txt
+
+# Код API/воркеров и ML-конвейер: PYTHONPATH=/app/ML делает ML-модули
+# импортируемыми так же, как при локальном PYTHONPATH=/app/ML.
+COPY backend/ /app/
+COPY ML/ /app/ML/
+
+RUN groupadd --system app \
+    && useradd --system --gid app --home-dir /app app \
+    && mkdir -p /app/data/uploads \
+    && chown -R app:app /app/data
+
+USER app
+
+CMD ["python", "-m", "app.rq_worker", "--queue", "extractions", "--no-scheduler"]

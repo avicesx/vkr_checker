@@ -10,11 +10,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
+from app import statuses
 from app.artifact_names import document_stem, user_report_filename
+from app.errors import error_next_step, error_retryable
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
 from app.rule_types import seed_rule_types
@@ -33,6 +35,11 @@ class CheckNotFoundError(LookupError):
 
 class CheckNotReadyError(RuntimeError):
     """Результат проверки ещё не готов или его артефакты недоступны."""
+
+
+def _normalized_status(value: str) -> CheckStatus:
+    """Статус строки в схеме API: легаси ``uploaded`` читается как ``queued``."""
+    return CheckStatus(statuses.normalize_status(value))
 
 
 class CheckStore:
@@ -121,6 +128,7 @@ class CheckStore:
         return CheckResponse(
             id=check_id,
             status=CheckStatus.QUEUED,
+            status_label=statuses.status_label(statuses.STATUS_QUEUED),
             created_at=created_at,
             queued_at=queued_at,
             attempts=0,
@@ -131,6 +139,32 @@ class CheckStore:
             unchecked_count=0,
             result_available=False,
         )
+
+    def mark_enqueue_failed(
+        self,
+        check_id: str,
+        error_code: str,
+        error_message: str,
+    ) -> bool:
+        """Помечает проверку ``failed``, если её не удалось поставить в очередь.
+
+        Возвращает ``True``, если строка обновлена: клиент получил 503, и в
+        базе не остаётся «висящей» проверки в статусе ``queued``/``processing``.
+        """
+        with self.session_factory.begin() as session:
+            result = session.execute(
+                update(UploadedCheck)
+                .where(UploadedCheck.id == check_id)
+                .values(
+                    status=CheckStatus.FAILED.value,
+                    finished_at=datetime.now(timezone.utc),
+                    next_attempt_at=None,
+                    error_code=error_code[:64],
+                    error_message=error_message,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            return result.rowcount > 0
 
     def get_check(self, check_id: str) -> CheckResponse | None:
         with self.session_factory() as session:
@@ -193,14 +227,14 @@ class CheckStore:
             )
             if check is None:
                 raise CheckNotFoundError("Проверка не найдена")
-            if CheckStatus(check.status) is not CheckStatus.COMPLETED:
+            if _normalized_status(check.status) is not CheckStatus.COMPLETED:
                 raise CheckNotReadyError("Результат проверки ещё не готов")
             session.expunge(check)
             return check
 
     def _to_response(self, check: UploadedCheck) -> CheckResponse:
         """Собирает ответ статуса; признак готовности требует оба артефакта."""
-        check_status = CheckStatus(check.status)
+        check_status = _normalized_status(check.status)
         result_available = (
             check_status is CheckStatus.COMPLETED
             and self._resolve_stored_file(check.report_path) is not None
@@ -209,6 +243,7 @@ class CheckStore:
         return CheckResponse(
             id=check.id,
             status=check_status,
+            status_label=statuses.status_label(check_status.value),
             created_at=check.created_at,
             stage=check.stage,
             attempts=check.attempts,
@@ -220,6 +255,10 @@ class CheckStore:
             result_available=result_available,
             error_code=check.error_code,
             error_message=check.error_message,
+            error_next_step=(
+                error_next_step(check.error_code) if check.error_code else None
+            ),
+            retryable=error_retryable(check.error_code) if check.error_code else False,
             queued_at=check.queued_at,
             started_at=check.started_at,
             finished_at=check.finished_at,

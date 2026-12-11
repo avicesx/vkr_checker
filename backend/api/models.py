@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field
 class CheckStatus(str, Enum):
     """состояния проверки, доступные через API статуса"""
 
-    UPLOADED = "uploaded"
     QUEUED = "queued"
     PROCESSING = "processing"
     COMPLETED = "completed"
@@ -24,6 +23,7 @@ class CheckResponse(BaseModel):
                 {
                     "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
                     "status": "queued",
+                    "status_label": "в очереди",
                     "created_at": "2026-11-06T07:00:00Z",
                     "stage": None,
                     "attempts": 0,
@@ -35,6 +35,8 @@ class CheckResponse(BaseModel):
                     "result_available": False,
                     "error_code": None,
                     "error_message": None,
+                    "error_next_step": None,
+                    "retryable": False,
                     "queued_at": "2026-11-06T07:00:00Z",
                     "started_at": None,
                     "finished_at": None,
@@ -48,6 +50,12 @@ class CheckResponse(BaseModel):
         description=(
             "Текущее состояние. После загрузки задаётся queued; значения processing, "
             "completed и failed выставляет фоновый обработчик."
+        )
+    )
+    status_label: str = Field(
+        description=(
+            "Русская подпись статуса для показа пользователю: «в очереди», "
+            "«в работе», «готово» или «ошибка»."
         )
     )
     created_at: datetime = Field(description="Время создания проверки в UTC")
@@ -85,7 +93,22 @@ class CheckResponse(BaseModel):
         default=None, description="Машиночитаемый код ошибки обработки"
     )
     error_message: str | None = Field(
-        default=None, description="Текст ошибки обработки для показа пользователю"
+        default=None, description="Понятный пользователю текст ошибки обработки"
+    )
+    error_next_step: str | None = Field(
+        default=None,
+        description=(
+            "Что пользователю сделать дальше при этой ошибке. Заполняется по "
+            "коду ошибки из каталога app.errors."
+        ),
+    )
+    retryable: bool = Field(
+        default=False,
+        description=(
+            "Можно ли повторить операцию: True для временных ошибок (таймаут, "
+            "недоступность очереди или сервиса), False для ошибок в документе. "
+            "Для незавершённых проверок — False."
+        ),
     )
     queued_at: datetime | None = Field(
         default=None, description="Время постановки проверки в очередь в UTC"
@@ -95,6 +118,109 @@ class CheckResponse(BaseModel):
     )
     finished_at: datetime | None = Field(
         default=None, description="Время завершения обработки в UTC"
+    )
+
+
+class ExtractionResponse(BaseModel):
+    """Состояние фонового извлечения правил из методички.
+
+    Статусы и русские подписи те же, что у проверки ВКР: запись создаётся в
+    ``queued``, воркер переводит её в ``processing`` и затем в
+    ``completed``/``failed``. Пока извлечение не завершено, ``result_available``
+    равно ``False``, а ``GET /extractions/{id}/result`` отвечает 404.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "id": "d2c4f0a1-5b6e-4a7c-9d31-0e2f7a8b4c11",
+                    "status": "queued",
+                    "status_label": "в очереди",
+                    "created_at": "2026-12-11T09:00:00Z",
+                    "stage": None,
+                    "attempts": 0,
+                    "model": "qwen3.5:4b",
+                    "rules_count": 0,
+                    "result_available": False,
+                    "error_code": None,
+                    "error_message": None,
+                    "error_next_step": None,
+                    "retryable": False,
+                    "queued_at": "2026-12-11T09:00:00Z",
+                    "started_at": None,
+                    "finished_at": None,
+                }
+            ]
+        }
+    )
+
+    id: UUID = Field(description="Уникальный идентификатор извлечения правил")
+    status: CheckStatus = Field(
+        description=(
+            "Текущее состояние: queued, processing, completed или failed. "
+            "После загрузки задаётся queued; остальные значения выставляет "
+            "фоновый воркер извлечения."
+        )
+    )
+    status_label: str = Field(
+        description=(
+            "Русская подпись статуса для показа пользователю: «в очереди», "
+            "«в работе», «готово» или «ошибка»."
+        )
+    )
+    created_at: datetime = Field(description="Время создания извлечения в UTC")
+
+    stage: str | None = Field(
+        default=None,
+        description=(
+            "Текущий этап извлечения: parse, extract или save. "
+            "Заполняется воркером по ходу обработки."
+        ),
+    )
+    attempts: int | None = Field(
+        default=None, description="Сколько раз воркер брал извлечение в работу"
+    )
+    model: str | None = Field(
+        default=None,
+        description="Модель Ollama, выбранная для извлечения правил",
+    )
+    rules_count: int | None = Field(
+        default=None, description="Сколько правил извлечено из методички"
+    )
+    result_available: bool | None = Field(
+        default=None,
+        description="True, когда result.json готов и его можно скачать",
+    )
+    error_code: str | None = Field(
+        default=None, description="Машиночитаемый код ошибки извлечения"
+    )
+    error_message: str | None = Field(
+        default=None, description="Понятный пользователю текст ошибки извлечения"
+    )
+    error_next_step: str | None = Field(
+        default=None,
+        description=(
+            "Что пользователю сделать дальше при этой ошибке. Заполняется по "
+            "коду ошибки из каталога app.errors."
+        ),
+    )
+    retryable: bool = Field(
+        default=False,
+        description=(
+            "Можно ли повторить извлечение: True для временных ошибок "
+            "(таймаут, недоступность сервиса извлечения), False для ошибок в "
+            "методичке. Для незавершённых извлечений — False."
+        ),
+    )
+    queued_at: datetime | None = Field(
+        default=None, description="Время постановки извлечения в очередь в UTC"
+    )
+    started_at: datetime | None = Field(
+        default=None, description="Время начала обработки воркером в UTC"
+    )
+    finished_at: datetime | None = Field(
+        default=None, description="Время завершения извлечения в UTC"
     )
 
 

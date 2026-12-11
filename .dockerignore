@@ -1,0 +1,43 @@
+# Контекст сборки backend/Dockerfile.extractor — корень репозитория (compose: context: .).
+# Исключаем всё, что не нужно образу воркера извлечения, но занимает место и
+# ломает кэш слоёв: git, кэши Python, локальные данные и артефакты фронтенда.
+
+# Git и служебные каталоги
+/.git/
+/.github/
+/.agent-teams/
+/.tmp-pg/
+/browser-screenshots/
+
+# Python-кэши и виртуальные окружения
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Локальные данные, окружение и артефакты
+/data/
+backend/data/
+/uploads/
+backend/uploads/
+*.sqlite3
+.env
+.env.*
+!/.env.example
+
+# Тесты и инструменты разработки: воркеру извлечения они не нужны
+/backend/tests/
+/backend/pytest.ini
+/backend/requirements-dev.txt
+/backend/README.md
+
+# Фронтенд и документация
+/frontend/
+/docs/
+/*.md

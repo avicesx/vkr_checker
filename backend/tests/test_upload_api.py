@@ -12,6 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import MAX_FILE_SIZE_BYTES, create_app
+from app import jobs
+from app.database import create_database_engine, create_session_factory
+from app.errors import error_message
 from app.models import UploadedCheck
 
 OLE_COMPOUND_FILE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -97,6 +100,9 @@ def test_upload_creates_check_and_status_is_retrievable(
         assert response.status_code == 201
         created = response.json()
         assert created["status"] == "queued"
+        assert created["status_label"] == "в очереди"
+        assert created["error_next_step"] is None
+        assert created["retryable"] is False
         assert created["id"]
         assert created["queued_at"] is not None
         assert created["result_available"] is False
@@ -564,13 +570,58 @@ def test_repeated_uploads_get_distinct_ids_and_keep_previous_files(
     assert (first_dir / "guidelines.pdf").read_bytes() == b"%PDF-1.7\nfirst"
 
 
+def test_corrupted_docx_fails_with_human_message(tmp_path: Path) -> None:
+    """Повреждённый после загрузки DOCX получает corrupted_docx и русский текст."""
+    with _client(tmp_path) as client:
+        created = client.post("/api/v1/checks", files=_upload_files()).json()
+        check_id = created["id"]
+        store = client.app.state.check_store
+        with store.session_factory() as session:
+            check = session.get(UploadedCheck, check_id)
+            assert check is not None and check.thesis_path
+            stored = Path(check.thesis_path)
+        # Файл прошёл валидацию при загрузке, но оказался испорчен на диске.
+        stored.write_bytes(b"this is definitely not a docx package")
+
+        jobs.run_check_job(
+            check_id,
+            session_factory=store.session_factory,
+            storage_dir=store.storage_dir,
+        )
+
+        status_response = client.get(f"/api/v1/checks/{check_id}")
+
+    assert status_response.status_code == 200
+    status = status_response.json()
+    assert status["status"] == "failed"
+    assert status["status_label"] == "ошибка"
+    assert status["error_code"] == "corrupted_docx"
+    assert status["error_message"] == (
+        "Файл повреждён или это не .docx. Пересохраните документ и загрузите снова."
+    )
+    assert status["error_next_step"]
+    assert status["retryable"] is False
+    assert "this is definitely not a docx package" not in status["error_message"]
+    assert str(stored) not in status["error_message"]
+
+
 def test_openapi_contract_is_checked_in_and_matches_application() -> None:
     """проверяет соответствие OpenAPI-контракта схеме приложения"""
     contract_path = Path(__file__).resolve().parents[1] / "openapi.json"
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
     application_contract = create_app().openapi()
 
-    assert contract == application_contract
+    if contract != application_contract:
+        command = (
+            "python -c \"import json; from pathlib import Path; "
+            "from api.main import app; "
+            "Path('openapi.json').write_text(json.dumps(app.openapi(), "
+            "ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')\""
+        )
+        pytest.fail(
+            "backend/openapi.json рассинхронизирован со схемой приложения. "
+            "Перегенерируйте контракт из каталога backend:\n" + command
+        )
 
 
 def test_upload_storage_dir_environment_is_respected(
@@ -617,3 +668,47 @@ def test_api_can_save_and_read_checks_in_postgresql(tmp_path: Path) -> None:
 
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "queued"
+
+
+def test_internal_error_message_hides_technical_details(tmp_path: Path) -> None:
+    """В API уходит человеческий текст каталога, а не str(exc) исключения."""
+    marker = "SECRET-INTERNAL-MARKER-7742"
+    storage_dir = tmp_path / "internal-store"
+    database_url = _database_url()
+
+    def boom(check_id, factory, storage, *, expected_attempt):
+        raise RuntimeError(f"{marker}: /srv/private/pipeline.py")
+
+    with TestClient(
+        create_app(
+            storage_dir,
+            database_url=database_url,
+            admin_token="test-admin-token",
+            enqueuer=lambda check_id: None,
+        )
+    ) as client:
+        created = client.post("/api/v1/checks", files=_upload_files()).json()
+        engine = create_database_engine(database_url)
+        factory = create_session_factory(engine)
+        original = jobs._run_pipeline
+        jobs._run_pipeline = boom
+        try:
+            # internal_error ретраибелен: исключение по-прежнему уходит в RQ.
+            with pytest.raises(RuntimeError, match=marker):
+                jobs.run_check_job(
+                    created["id"],
+                    session_factory=factory,
+                    storage_dir=storage_dir,
+                )
+        finally:
+            jobs._run_pipeline = original
+            engine.dispose()
+
+        response = client.get(f"/api/v1/checks/{created['id']}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "failed"
+    assert body["error_code"] == "internal_error"
+    assert body["error_message"] == error_message("internal_error")
+    assert marker not in response.text

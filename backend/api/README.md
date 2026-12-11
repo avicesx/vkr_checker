@@ -67,9 +67,36 @@ python -m uvicorn api.main:app --host 0.0.0.0 --port 8000
 только из записи в базе и обязан находиться внутри `CHECK_STORAGE_DIR`; файлы
 по произвольным путям не выдаются.
 
-В перечислении статусов контракта OpenAPI зарезервированы значения `uploaded`,
-`queued`, `processing`, `completed` и `failed`. Загрузка создаёт проверку сразу
-в `queued`; `processing`, `completed` и `failed` выставляет воркер.
+`POST /api/v1/extractions` принимает multipart-поле `guidelines` (`.docx` или
+`.pdf`, не более 20 МиБ) и необязательное поле `model` — модель Ollama для
+извлечения. Методичка сохраняется в
+`<UPLOAD_STORAGE_DIR>/extractions/<id>/guidelines.<ext>`, запись создаётся в
+`queued` и задача ставится в очередь `extractions` (`RQ_EXTRACTION_QUEUE_NAME`,
+таймаут `EXTRACTION_TIMEOUT`). В ответе `201 Created` — `id`, `status`,
+`status_label`, `queued_at`, `model`, `attempts` и `rules_count`. Если Redis
+недоступен, извлечение помечается `failed` с кодом `queue_unavailable`, а API
+отвечает `503` с тем же русским сообщением, что и для проверок.
+
+`GET /api/v1/extractions/{extraction_id}` возвращает статус извлечения:
+`status`, русскую подпись `status_label`, этап `stage`, `attempts`,
+`rules_count`, `error_code`, `error_message`, `error_next_step`, времена и
+признак `result_available` (истинен, только когда статус `completed` и файл
+результата существует). Неизвестный UUID — `404`.
+
+`GET /api/v1/extractions/{extraction_id}/result` отдаёт `result.json`
+извлечённых правил с заголовком
+`Content-Disposition: attachment; filename="<id>_rules.json"`. Пока извлечение
+не завершено или файла результата нет, возвращается `404`.
+
+В перечислении статусов контракта OpenAPI ровно четыре значения: `queued`,
+`processing`, `completed` и `failed`. Пятое (`uploaded`) выведено из оборота:
+загрузка сразу создаёт проверку в `queued`, а `processing`, `completed` и
+`failed` выставляет воркер. Рядом с `status` ответ отдаёт русскую подпись
+`status_label` («в очереди», «в работе», «готово», «ошибка»), а у `failed` —
+`error_code`, понятный `error_message` и `error_next_step`. Старые строки
+`uploaded` переводятся в `queued` миграцией `b7e2d4c9f1a3` и дополнительно
+нормализуются при чтении. Те же `status` и `status_label` используются в
+ответах извлечения правил.
 
 ### Администрирование
 
