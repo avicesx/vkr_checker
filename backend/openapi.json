@@ -1548,12 +1548,14 @@
         "properties": {
           "thesis": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Thesis",
             "description": "ВКР в формате DOCX, DOC, ODT или PDF; не более 20 МиБ"
           },
           "guidelines": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Guidelines",
             "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
@@ -1562,6 +1564,7 @@
             "anyOf": [
               {
                 "type": "string",
+                "format": "binary",
                 "contentMediaType": "application/octet-stream"
               },
               {
@@ -1583,6 +1586,7 @@
         "properties": {
           "guidelines": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Guidelines",
             "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
