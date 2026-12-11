@@ -113,6 +113,12 @@ python -m app.rq_worker
 | `EXTRACTION_FAKE` | выключен | `1` — детерминированный FakeExtractor вместо Ollama (тесты и отладка) |
 | `EXTRACTION_ML_PATH` | `../ML` от `backend` | Каталог ML-конвейера, если он лежит не рядом с backend |
 
+Время в API всегда отдаётся в UTC. `create_database_engine` в `app/database.py`
+открывает соединение psycopg с `options='-c timezone=UTC'`, поэтому
+`timestamptz` читается в UTC независимо от зоны сервера PostgreSQL и хоста.
+Поля `created_at`, `queued_at`, `started_at`, `finished_at` для одной записи
+совпадают в ответах POST и GET и оканчиваются на `Z`.
+
 Задача ставится с `job_id = check_id`, поэтому повторная постановка той же
 проверки не создаёт дубль. Воркер вызывает `app.jobs.run_check_job`: тот
 переводит строку в `processing`, увеличивает `attempts` и запускает
