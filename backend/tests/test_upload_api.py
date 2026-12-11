@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import MAX_FILE_SIZE_BYTES, create_app
+from app import jobs
 from app.models import UploadedCheck
 
 OLE_COMPOUND_FILE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -97,6 +98,8 @@ def test_upload_creates_check_and_status_is_retrievable(
         assert response.status_code == 201
         created = response.json()
         assert created["status"] == "queued"
+        assert created["status_label"] == "в очереди"
+        assert created["error_next_step"] is None
         assert created["id"]
         assert created["queued_at"] is not None
         assert created["result_available"] is False
@@ -562,6 +565,40 @@ def test_repeated_uploads_get_distinct_ids_and_keep_previous_files(
         _docx_bytes("second")
     )
     assert (first_dir / "guidelines.pdf").read_bytes() == b"%PDF-1.7\nfirst"
+
+
+def test_corrupted_docx_fails_with_human_message(tmp_path: Path) -> None:
+    """Повреждённый после загрузки DOCX получает corrupted_docx и русский текст."""
+    with _client(tmp_path) as client:
+        created = client.post("/api/v1/checks", files=_upload_files()).json()
+        check_id = created["id"]
+        store = client.app.state.check_store
+        with store.session_factory() as session:
+            check = session.get(UploadedCheck, check_id)
+            assert check is not None and check.thesis_path
+            stored = Path(check.thesis_path)
+        # Файл прошёл валидацию при загрузке, но оказался испорчен на диске.
+        stored.write_bytes(b"this is definitely not a docx package")
+
+        jobs.run_check_job(
+            check_id,
+            session_factory=store.session_factory,
+            storage_dir=store.storage_dir,
+        )
+
+        status_response = client.get(f"/api/v1/checks/{check_id}")
+
+    assert status_response.status_code == 200
+    status = status_response.json()
+    assert status["status"] == "failed"
+    assert status["status_label"] == "ошибка"
+    assert status["error_code"] == "corrupted_docx"
+    assert status["error_message"] == (
+        "Файл повреждён или это не .docx. Пересохраните документ и загрузите снова."
+    )
+    assert status["error_next_step"]
+    assert "this is definitely not a docx package" not in status["error_message"]
+    assert str(stored) not in status["error_message"]
 
 
 def test_openapi_contract_is_checked_in_and_matches_application() -> None:

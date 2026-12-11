@@ -17,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.database import create_database_engine, create_session_factory
 from app.errors import QUEUE_UNAVAILABLE_CODE, QUEUE_UNAVAILABLE_MESSAGE
+from app.logging_config import configure_logging
 
 from .admin import router as admin_router
 from .models import CheckResponse, ErrorResponse
@@ -219,6 +220,7 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if store is None or engine is None:
             raise RuntimeError("Для запуска API задайте переменную DATABASE_URL")
+        configure_logging()
         store.initialize()
         try:
             yield

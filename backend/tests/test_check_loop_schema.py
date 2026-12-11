@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 BASELINE_REVISION = "95f6b91fcc64"
-HEAD_REVISION = "a1f4c7d92b60"
+HEAD_REVISION = "b7e2d4c9f1a3"
 
 BASELINE_UPLOAD_CHECK_COLUMNS = [
     "id",
@@ -186,6 +186,40 @@ def test_migration_goes_up_down_and_up_again(empty_database_url: str) -> None:
             BASELINE_UPLOAD_CHECK_COLUMNS + list(NEW_UPLOAD_CHECK_COLUMNS)
         )
         assert list(_columns(engine, "finding")) == FINDING_COLUMNS
+    finally:
+        engine.dispose()
+
+
+def test_migration_normalizes_legacy_uploaded_status(
+    empty_database_url: str,
+) -> None:
+    """Ревизия переводит старые строки uploaded в queued и заполняет queued_at."""
+    engine = create_database_engine(empty_database_url)
+    try:
+        config = build_alembic_config(empty_database_url)
+        command.upgrade(config, "a1f4c7d92b60")
+        check_id = str(uuid4())
+        _insert_upload_check(engine, check_id)
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE upload_check SET status = 'uploaded', "
+                    "queued_at = NULL WHERE id = :id"
+                ),
+                {"id": check_id},
+            )
+
+        command.upgrade(config, "head")
+
+        with engine.connect() as connection:
+            status, queued_at = connection.execute(
+                text(
+                    "SELECT status, queued_at FROM upload_check WHERE id = :id"
+                ),
+                {"id": check_id},
+            ).one()
+        assert status == "queued"
+        assert queued_at is not None
     finally:
         engine.dispose()
 

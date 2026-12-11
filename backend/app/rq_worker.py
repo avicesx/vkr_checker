@@ -31,12 +31,19 @@ from redis import Redis
 from rq import Queue, Worker
 
 from . import jobs, rq_queue
+from .logging_config import configure_logging
 
 LOGGER = logging.getLogger("app.rq_worker")
 
 
 def setup_logging(level: str = "INFO") -> None:
-    """Логи воркера — в stdout, без дублей при повторном вызове."""
+    """Логи воркера — в stdout, без дублей при повторном вызове.
+
+    При ``LOG_JSON=1`` включается структурированный JSON-формат (см.
+    ``app.logging_config``), иначе используется прежний текстовый.
+    """
+    if configure_logging(level) is not None:
+        return
     root = logging.getLogger()
     root.setLevel(level.upper())
     if not any(getattr(handler, "_rq_worker", False) for handler in root.handlers):

@@ -1,15 +1,21 @@
-"""Статусы проверки и таймауты фоновой обработки.
+"""Статусы проверки, их русские подписи и таймауты фоновой обработки.
 
 Единый источник правды для API, RQ-задач и пайплайна: строки статусов
 попадают в ``upload_check.status`` и в ответы API, поэтому меняются только
 здесь. Очередь — RQ поверх Redis, а ``upload_check`` остаётся хранилищем
 состояния и точкой fencing по номеру попытки.
+
+Состояния ровно четыре: ``queued``, ``processing``, ``completed`` и
+``failed``. Пятое состояние прежних версий ``uploaded`` больше не
+используется: POST сразу ставит проверку в ``queued``. Старые строки
+``uploaded`` переводятся в ``queued`` миграцией ``b7e2d4c9f1a3``, а на
+чтении дополнительно нормализуются через :func:`normalize_status`, чтобы
+API не отдавал неизвестный статус даже на непромигрированной базе.
 """
 
 from __future__ import annotations
 
 #: Состояния записи ``upload_check``.
-STATUS_UPLOADED = "uploaded"
 STATUS_QUEUED = "queued"
 STATUS_PROCESSING = "processing"
 STATUS_COMPLETED = "completed"
@@ -36,14 +42,38 @@ RETRY_INTERVALS = (60, 180)
 #: Машиночитаемый код ошибки задачи, не уложившейся в отведённое время.
 STALE_ERROR_CODE = "timeout"
 
-#: Понятные пользователю названия статусов для сообщений и логов.
+#: Статус прежних версий: запись создавалась до постановки в очередь.
+LEGACY_STATUS_UPLOADED = "uploaded"
+
+#: Легаси-статусы, которые на чтении считаются актуальными.
+LEGACY_STATUS_ALIASES = {LEGACY_STATUS_UPLOADED: STATUS_QUEUED}
+
+#: Понятные пользователю подписи статусов (их показывает API и веб-интерфейс).
 STATUS_LABELS = {
-    STATUS_UPLOADED: "загружена",
     STATUS_QUEUED: "в очереди",
-    STATUS_PROCESSING: "обрабатывается",
-    STATUS_COMPLETED: "завершена",
-    STATUS_FAILED: "завершилась ошибкой",
+    STATUS_PROCESSING: "в работе",
+    STATUS_COMPLETED: "готово",
+    STATUS_FAILED: "ошибка",
 }
+
+#: Подпись для статуса, которого нет в текущей схеме.
+UNKNOWN_STATUS_LABEL = "неизвестный статус"
+
+
+def normalize_status(value: str) -> str:
+    """Приводит статус к актуальному набору состояний.
+
+    Единственное легаси-значение — ``uploaded``; оно трактуется как
+    ``queued``. Неизвестные строки возвращаются как есть, чтобы API мог
+    показать их без падения.
+    """
+    raw = str(value or "").strip()
+    return LEGACY_STATUS_ALIASES.get(raw, raw)
+
+
+def status_label(value: str | None) -> str:
+    """Русская подпись статуса; для неизвестного значения — нейтральный текст."""
+    return STATUS_LABELS.get(normalize_status(value or ""), UNKNOWN_STATUS_LABEL)
 
 
 def attempts_word(count: int) -> str:
@@ -66,6 +96,7 @@ def timeout_error_message(
     """Текст терминальной ошибки для задачи, зависшей в ``processing``."""
     seconds = int(round(timeout))
     return (
-        "Проверка не завершилась за отведённое время "
-        f"({seconds} с) и исчерпала {attempts} {attempts_word(attempts)} обработки"
+        "Проверка заняла слишком много времени: обработка не завершилась за "
+        f"{seconds} с и исчерпала {attempts} {attempts_word(attempts)}. "
+        "Попробуйте отправить документ ещё раз."
     )

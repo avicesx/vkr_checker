@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field
 class CheckStatus(str, Enum):
     """состояния проверки, доступные через API статуса"""
 
-    UPLOADED = "uploaded"
     QUEUED = "queued"
     PROCESSING = "processing"
     COMPLETED = "completed"
@@ -24,6 +23,7 @@ class CheckResponse(BaseModel):
                 {
                     "id": "c1be2bc2-3f3a-42b6-b7ca-33bd47011af0",
                     "status": "queued",
+                    "status_label": "в очереди",
                     "created_at": "2026-11-06T07:00:00Z",
                     "stage": None,
                     "attempts": 0,
@@ -35,6 +35,7 @@ class CheckResponse(BaseModel):
                     "result_available": False,
                     "error_code": None,
                     "error_message": None,
+                    "error_next_step": None,
                     "queued_at": "2026-11-06T07:00:00Z",
                     "started_at": None,
                     "finished_at": None,
@@ -48,6 +49,12 @@ class CheckResponse(BaseModel):
         description=(
             "Текущее состояние. После загрузки задаётся queued; значения processing, "
             "completed и failed выставляет фоновый обработчик."
+        )
+    )
+    status_label: str = Field(
+        description=(
+            "Русская подпись статуса для показа пользователю: «в очереди», "
+            "«в работе», «готово» или «ошибка»."
         )
     )
     created_at: datetime = Field(description="Время создания проверки в UTC")
@@ -85,7 +92,14 @@ class CheckResponse(BaseModel):
         default=None, description="Машиночитаемый код ошибки обработки"
     )
     error_message: str | None = Field(
-        default=None, description="Текст ошибки обработки для показа пользователю"
+        default=None, description="Понятный пользователю текст ошибки обработки"
+    )
+    error_next_step: str | None = Field(
+        default=None,
+        description=(
+            "Что пользователю сделать дальше при этой ошибке. Заполняется по "
+            "коду ошибки из каталога app.errors."
+        ),
     )
     queued_at: datetime | None = Field(
         default=None, description="Время постановки проверки в очередь в UTC"

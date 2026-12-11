@@ -1396,6 +1396,11 @@
             "$ref": "#/components/schemas/CheckStatus",
             "description": "Текущее состояние. После загрузки задаётся queued; значения processing, completed и failed выставляет фоновый обработчик."
           },
+          "status_label": {
+            "type": "string",
+            "title": "Status Label",
+            "description": "Русская подпись статуса для показа пользователю: «в очереди», «в работе», «готово» или «ошибка»."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -1520,7 +1525,19 @@
               }
             ],
             "title": "Error Message",
-            "description": "Текст ошибки обработки для показа пользователю"
+            "description": "Понятный пользователю текст ошибки обработки"
+          },
+          "error_next_step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Next Step",
+            "description": "Что пользователю сделать дальше при этой ошибке. Заполняется по коду ошибки из каталога app.errors."
           },
           "queued_at": {
             "anyOf": [
@@ -1566,6 +1583,7 @@
         "required": [
           "id",
           "status",
+          "status_label",
           "created_at"
         ],
         "title": "CheckResponse",
@@ -1580,6 +1598,7 @@
             "queued_at": "2026-11-06T07:00:00Z",
             "result_available": false,
             "status": "queued",
+            "status_label": "в очереди",
             "total_findings": 0,
             "unchecked_count": 0,
             "warning_count": 0
@@ -1589,7 +1608,6 @@
       "CheckStatus": {
         "type": "string",
         "enum": [
-          "uploaded",
           "queued",
           "processing",
           "completed",

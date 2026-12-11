@@ -344,10 +344,10 @@ def test_rerun_does_not_duplicate_findings(
         assert positions == list(range(EXPECTED_FINDINGS))
 
 
-def test_broken_thesis_fails_with_parse_error(
+def test_broken_thesis_fails_with_human_error(
     e2e_database_url: str, storage_dir: Path, rq_queue: Queue
 ) -> None:
-    """Битый файл даёт failed/parse_error, текст ошибки и недоступные артефакты."""
+    """Битый DOCX даёт failed/corrupted_docx, понятный текст и без артефактов."""
     application = _app(storage_dir, e2e_database_url, rq_queue)
     with TestClient(application) as client:
         check_id = _upload(client)["id"]
@@ -363,8 +363,10 @@ def test_broken_thesis_fails_with_parse_error(
         status = status_response.json()
         assert status["status"] == "failed"
         assert status["stage"] == "parse"
-        assert status["error_code"] == "parse_error"
-        assert status["error_message"] and status["error_message"].strip()
+        assert status["error_code"] == "corrupted_docx"
+        assert status["status_label"] == "ошибка"
+        assert "Файл повреждён или это не .docx" in status["error_message"]
+        assert "this is definitely not a docx package" not in status["error_message"]
         assert "C:\\" not in status["error_message"]
         assert str(thesis_path) not in status["error_message"]
         assert str(storage_dir) not in status["error_message"]

@@ -36,7 +36,12 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app import statuses
-from app.errors import OwnershipLostError
+from app.errors import (
+    OwnershipLostError,
+    classify_exception,
+    error_spec,
+    is_encrypted_document,
+)
 from app.artifact_names import document_stem, user_report_filename
 from app.models import Finding, UploadedCheck
 from parser.core.schema import ParsedDocument
@@ -82,10 +87,11 @@ _PARSE_MODE_BY_SUFFIX = {
 _DOCX_PAIRABLE_SUFFIXES = frozenset({".docx", ".doc", ".odt"})
 
 #: Текст для ``conversion_error``: пользователю нужен следующий шаг, а не детали LO.
-_CONVERSION_ERROR_MESSAGE = (
-    "Не удалось сконвертировать документ (.doc/.odt). "
-    "Пересохраните файл в .docx и загрузите снова."
-)
+#: Источник — общий каталог ошибок, чтобы API и пайплайн говорили одинаково.
+_CONVERSION_ERROR_MESSAGE = error_spec("conversion_error").message
+
+#: Форматы, у которых проверяем пароль до разбора: зашифрованный OOXML — OLE-файл.
+_ENCRYPTABLE_SUFFIXES = frozenset({".docx"})
 
 #: Категориальная уверенность движка → число в ``finding.confidence``.
 _CONFIDENCE_SCORES = {
@@ -495,7 +501,21 @@ def _fail(
         if ruleset_id is not None:
             check.ruleset_id = ruleset_id
     duration = time.monotonic() - started_monotonic
-    logger.warning("Проверка %s завершилась ошибкой %s: %s", check_id, code, message)
+    logger.warning(
+        "Проверка %s завершилась ошибкой %s (%s, %.1f c): %s",
+        check_id,
+        code,
+        statuses.status_label(statuses.STATUS_FAILED),
+        duration,
+        message,
+        extra={
+            "check_id": check_id,
+            "stage": stage,
+            "duration": round(duration, 3),
+            "error_code": code,
+            "status": statuses.STATUS_FAILED,
+        },
+    )
     return CheckResult(
         check_id=check_id,
         status="failed",
@@ -719,6 +739,26 @@ def run_check(
             started_monotonic=started_monotonic,
         )
 
+    if suffix in _ENCRYPTABLE_SUFFIXES and is_encrypted_document(source):
+        # Зашифрованный .docx — OLE-контейнер с EncryptedPackage: парсер увидит
+        # «битый ZIP», поэтому проверяем пароль заранее и даём отдельный код.
+        logger.warning(
+            "Проверка %s: документ %s зашифрован паролем", check_id, source.name
+        )
+        return _fail(
+            session_factory,
+            check_id,
+            expected_attempt=expected_attempt,
+            code="encrypted_docx",
+            message=error_spec("encrypted_docx").message,
+            stage="parse",
+            parse_mode=active_parse_mode,
+            ruleset_id=row.ruleset_id,
+            final_dir=final_dir,
+            staging_dir=None,
+            started_monotonic=started_monotonic,
+        )
+
     if reference_pdf is not None and not reference_pdf.is_file():
         return _fail(
             session_factory,
@@ -815,20 +855,24 @@ def run_check(
             ruleset_version=active_ruleset.ruleset_version,
         )
     except Exception as exc:
+        # Технические подробности остаются в логе, пользователь получает
+        # человеческий текст из каталога ошибок.
+        spec = classify_exception(exc, source_suffix=suffix)
         detail = _describe_exception(exc, source, storage)
-        if active_parse_mode == "pdf_only":
-            message = (
-                "Не удалось открыть PDF: файл повреждён или не является "
-                "корректным PDF."
-            )
-        else:
-            message = f"Не удалось разобрать документ: {detail}"
+        logger.warning(
+            "Проверка %s: разбор %s не удался (%s): %s",
+            check_id,
+            source.name,
+            spec.code,
+            detail,
+            extra={"check_id": check_id, "stage": "parse", "error_code": spec.code},
+        )
         return _fail(
             session_factory,
             check_id,
             expected_attempt=expected_attempt,
-            code="parse_error",
-            message=message,
+            code=spec.code,
+            message=spec.message,
             stage="parse",
             parse_mode=active_parse_mode,
             ruleset_id=active_ruleset.ruleset_id,
@@ -1119,6 +1163,13 @@ def run_check(
         annotation.findings_anchored,
         annotation.findings_total,
         annotation.losses,
+        extra={
+            "check_id": check_id,
+            "stage": "annotation",
+            "duration": round(duration, 3),
+            "status": statuses.STATUS_COMPLETED,
+            "total_findings": total,
+        },
     )
     return CheckResult(
         check_id=check_id,

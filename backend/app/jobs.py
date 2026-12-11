@@ -355,16 +355,26 @@ def run_check_job(
         attempts = start_attempt(session, check_id, timeout=timeout)
     if attempts is None:
         LOGGER.info(
-            "Проверка %s пропущена: задача уже обрабатывается или завершена", check_id
+            "Проверка %s пропущена: задача уже обрабатывается или завершена",
+            check_id,
+            extra={"check_id": check_id, "stage": "start", "status": "skipped"},
         )
         return {"check_id": check_id, "status": "skipped", "attempts": None}
 
+    resolved_timeout = int(processing_timeout() if timeout is None else timeout)
     LOGGER.info(
         "Проверка %s: начата попытка %s из %s (стадия запуска, таймаут %s c)",
         check_id,
         attempts,
         statuses.MAX_ATTEMPTS,
-        int(processing_timeout() if timeout is None else timeout),
+        resolved_timeout,
+        extra={
+            "check_id": check_id,
+            "stage": "start",
+            "attempts": attempts,
+            "timeout": resolved_timeout,
+            "status": statuses.STATUS_PROCESSING,
+        },
     )
     started = time.monotonic()
     pipeline = runner or _run_pipeline
@@ -382,6 +392,12 @@ def run_check_job(
             "Проверка %s: попытка %s потеряла владение, результат не записан",
             check_id,
             attempts,
+            extra={
+                "check_id": check_id,
+                "stage": "publish",
+                "attempts": attempts,
+                "status": "ownership_lost",
+            },
         )
         return {
             "check_id": check_id,
@@ -405,6 +421,13 @@ def run_check_job(
             attempts,
             code,
             "" if marked else " (строка уже принадлежит другой попытке)",
+            extra={
+                "check_id": check_id,
+                "stage": "error",
+                "attempts": attempts,
+                "error_code": code,
+                "status": statuses.STATUS_FAILED,
+            },
         )
         raise
 
@@ -412,15 +435,35 @@ def run_check_job(
     duration = time.monotonic() - started
     if status == statuses.STATUS_FAILED:
         LOGGER.warning(
-            "Проверка %s: попытка %s завершилась failed за %.1f c", check_id, attempts, duration
+            "Проверка %s: попытка %s завершилась failed (%s) за %.1f c",
+            check_id,
+            attempts,
+            statuses.status_label(statuses.STATUS_FAILED),
+            duration,
+            extra={
+                "check_id": check_id,
+                "stage": "done",
+                "attempts": attempts,
+                "duration": round(duration, 3),
+                "error_code": getattr(result, "error_code", None),
+                "status": statuses.STATUS_FAILED,
+            },
         )
     else:
         LOGGER.info(
-            "Проверка %s: попытка %s завершилась %s за %.1f c",
+            "Проверка %s: попытка %s завершилась %s (%s) за %.1f c",
             check_id,
             attempts,
             status,
+            statuses.status_label(status),
             duration,
+            extra={
+                "check_id": check_id,
+                "stage": "done",
+                "attempts": attempts,
+                "duration": round(duration, 3),
+                "status": status,
+            },
         )
     return {
         "check_id": check_id,
@@ -435,8 +478,9 @@ def mark_job_failure(
     connection: Any,
     exc_type: type[BaseException],
     exc_value: BaseException,
+    traceback: Any = None,
 ) -> None:
-    """Колбэк RQ ``on_failure``: закрывает проверку после таймаута.
+    """Колбэк RQ ``on_failure(job, connection, type, value, tb)``: закрывает проверку после таймаута.
 
     Промежуточные таймауты оставляют строку для следующего повтора; после
     последней попытки (``attempts >= MAX_ATTEMPTS``) проверка получает

@@ -507,16 +507,26 @@ def test_ownership_lost_before_publication_keeps_target(
 
 
 @pytest.mark.parametrize(
-    ("filename", "payload"),
+    ("filename", "payload", "expected_code", "expected_fragment"),
     [
-        ("empty.docx", b""),
-        ("broken.docx", b"this is definitely not a docx package"),
+        ("empty.docx", b"", "parse_error", "пуст"),
+        (
+            "broken.docx",
+            b"this is definitely not a docx package",
+            "corrupted_docx",
+            "Файл повреждён или это не .docx. Пересохраните документ и загрузите снова.",
+        ),
     ],
 )
-def test_broken_file_fails_as_parse_error(
-    pipeline_db, tmp_path: Path, filename: str, payload: bytes
+def test_broken_file_fails_with_human_error(
+    pipeline_db,
+    tmp_path: Path,
+    filename: str,
+    payload: bytes,
+    expected_code: str,
+    expected_fragment: str,
 ) -> None:
-    """Пустой или битый файл даёт failed/parse_error без артефактов и находок."""
+    """Пустой файл и битый DOCX получают разные понятные коды и тексты."""
     _engine, session_factory = pipeline_db
     source = tmp_path / filename
     source.write_bytes(payload)
@@ -526,14 +536,19 @@ def test_broken_file_fails_as_parse_error(
     result = run_check(check_id, session_factory, storage_dir)
 
     assert result.status == "failed"
-    assert result.error_code == "parse_error"
-    assert result.error_message and result.error_message.strip()
+    assert result.error_code == expected_code
+    message = result.error_message or ""
+    assert expected_fragment in message
+    # Технические подробности исключения остаются в логах, а не в API-поле.
+    assert "zip" not in message.lower()
+    assert "BadZipFile" not in message
     assert result.total_findings == 0 and result.findings_saved == 0
     assert result.report_path is None and result.annotated_path is None
 
     state = _check_state(session_factory, check_id)
     assert state.status == "failed"
-    assert state.error_code == "parse_error"
+    assert state.error_code == expected_code
+    assert state.error_message == message
     assert state.stage == "parse"
     assert state.total_findings == 0
     assert state.report_path is None and state.annotated_path is None
@@ -716,10 +731,10 @@ def test_broken_pdf_error_message_hides_paths(pipeline_db, tmp_path: Path) -> No
     result = run_check(check_id, session_factory, storage_dir)
 
     assert result.status == "failed"
-    assert result.error_code == "parse_error"
+    assert result.error_code == "corrupted_pdf"
     message = result.error_message or ""
     assert message.strip()
-    assert "Не удалось открыть PDF" in message
+    assert "PDF повреждён или не является корректным PDF" in message
     assert "C:\\" not in message
     assert str(source) not in message
     assert str(storage_dir) not in message

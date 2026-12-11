@@ -67,9 +67,14 @@ python -m uvicorn api.main:app --host 0.0.0.0 --port 8000
 только из записи в базе и обязан находиться внутри `CHECK_STORAGE_DIR`; файлы
 по произвольным путям не выдаются.
 
-В перечислении статусов контракта OpenAPI зарезервированы значения `uploaded`,
-`queued`, `processing`, `completed` и `failed`. Загрузка создаёт проверку сразу
-в `queued`; `processing`, `completed` и `failed` выставляет воркер.
+В перечислении статусов контракта OpenAPI ровно четыре значения: `queued`,
+`processing`, `completed` и `failed`. Пятое (`uploaded`) выведено из оборота:
+загрузка сразу создаёт проверку в `queued`, а `processing`, `completed` и
+`failed` выставляет воркер. Рядом с `status` ответ отдаёт русскую подпись
+`status_label` («в очереди», «в работе», «готово», «ошибка»), а у `failed` —
+`error_code`, понятный `error_message` и `error_next_step`. Старые строки
+`uploaded` переводятся в `queued` миграцией `b7e2d4c9f1a3` и дополнительно
+нормализуются при чтении.
 
 ### Администрирование
 
