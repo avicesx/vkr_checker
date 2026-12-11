@@ -2,8 +2,8 @@
 
 Проверяется фоновый сценарий ``app.extraction_jobs.run_extraction_job``:
 успешное извлечение с ``EXTRACTION_FAKE=1``, нераспознанная методичка, недоступный
-сервис извлечения и терминальный таймаут RQ через колбэк
-``mark_extraction_failure``. Ollama и Redis не нужны: LLM подменяется
+сервис извлечения, терминальный таймаут RQ через колбэк
+``mark_extraction_failure`` и реапер брошенных ``processing``-строк. Ollama и Redis не нужны: LLM подменяется
 ``FakeExtractor``, а задание вызывается как обычная функция.
 
 Каждый модуль работает на временной базе рядом с ``TEST_DATABASE_URL`` с
@@ -30,7 +30,13 @@ from sqlalchemy.exc import ProgrammingError
 from api.extraction_store import ExtractionStore
 from app.database import create_database_engine, create_session_factory
 from app.errors import error_message
-from app.extraction_jobs import mark_extraction_failure, run_extraction_job
+from app.extraction_jobs import (
+    mark_extraction_failure,
+    reap_stale_extractions,
+    reap_stale_extractions_job,
+    run_extraction_job,
+)
+from app import rq_queue, rq_worker
 from app.jobs import dispose_engines
 from app.migrations import apply_migrations
 from app.models import ExtractionJob
@@ -580,3 +586,254 @@ def test_parse_guidelines_requires_text(worker_env: Path) -> None:
     missing = worker_env / "nope.docx"
     with pytest.raises(GuidelineParseError):
         parse_guidelines(missing)
+
+
+def test_reaper_closes_stale_extraction(
+    database_url: str, worker_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Брошенный processing старше EXTRACTION_TIMEOUT закрывается failed/timeout."""
+    monkeypatch.setenv("EXTRACTION_TIMEOUT", "60")
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+
+    engine = _engine(database_url)
+    try:
+        with create_session_factory(engine).begin() as session:
+            closed = reap_stale_extractions(session)
+    finally:
+        engine.dispose()
+
+    # В общей тестовой базе могут быть и другие зависшие строки — проверяем свою.
+    assert extraction_id in closed
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_FAILED
+    assert row["error_code"] == "timeout"
+    assert "слишком много времени" in (row["error_message"] or "")
+    assert row["attempts"] == 1
+
+
+def test_reaper_keeps_fresh_processing(
+    database_url: str, worker_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Свежий processing не закрывается: легитимное извлечение идёт до 3 часов."""
+    monkeypatch.setenv("EXTRACTION_TIMEOUT", "3600")
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+
+    engine = _engine(database_url)
+    try:
+        with create_session_factory(engine).begin() as session:
+            closed = reap_stale_extractions(session)
+    finally:
+        engine.dispose()
+
+    assert extraction_id not in closed
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_PROCESSING
+    assert row["error_code"] is None
+
+
+def test_reaper_is_idempotent(
+    database_url: str, worker_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Повторный запуск реапера не меняет уже закрытую строку."""
+    monkeypatch.setenv("EXTRACTION_TIMEOUT", "60")
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+
+    engine = _engine(database_url)
+    try:
+        factory = create_session_factory(engine)
+        with factory.begin() as session:
+            assert extraction_id in reap_stale_extractions(session)
+        with factory.begin() as session:
+            assert extraction_id not in reap_stale_extractions(session)
+    finally:
+        engine.dispose()
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_FAILED
+    assert row["error_code"] == "timeout"
+
+
+def test_abandoned_job_callback_closes_processing(
+    database_url: str, worker_env: Path
+) -> None:
+    """AbandonedJobError (OOM/SIGKILL) закрывает брошенный processing как timeout."""
+    from rq.exceptions import AbandonedJobError
+
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=2,
+        stage="extract",
+        started_at=datetime.now(timezone.utc),
+    )
+
+    mark_extraction_failure(
+        _FakeJob(extraction_id, attempt=2),
+        None,
+        AbandonedJobError,
+        AbandonedJobError("job was abandoned"),
+    )
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_FAILED
+    assert row["attempts"] == 2
+    assert row["error_code"] == "timeout"
+
+
+def test_generic_failure_callback_closes_processing(
+    database_url: str, worker_env: Path
+) -> None:
+    """Любое исключение on_failure закрывает брошенный processing, если он ещё не закрыт."""
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc),
+    )
+
+    mark_extraction_failure(
+        _FakeJob(extraction_id, attempt=1),
+        None,
+        OSError,
+        OSError("worker crashed"),
+    )
+
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_FAILED
+    assert row["error_code"] == "timeout"
+
+
+def test_worker_reaps_extractions_on_start(
+    database_url: str,
+    worker_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Старт воркера extractions закрывает брошенную строку и планирует реапер в Redis."""
+    redis_url = os.environ.get("REDIS_TEST_URL")
+    if not redis_url:
+        pytest.skip("Для проверки реапера задайте REDIS_TEST_URL")
+    from redis import Redis
+
+    monkeypatch.setenv("REDIS_URL", redis_url)
+    monkeypatch.setenv("EXTRACTION_TIMEOUT", "60")
+    monkeypatch.setenv("RQ_EXTRACTION_QUEUE_NAME", f"extractions-reaper-{uuid4().hex[:8]}")
+    connection = Redis.from_url(redis_url, socket_connect_timeout=1.0)
+    try:
+        connection.ping()
+    except Exception as exc:  # pragma: no cover - зависит от окружения
+        connection.close()
+        pytest.skip(f"Redis недоступен по REDIS_TEST_URL: {exc}")
+
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+
+    queue = rq_queue.get_extraction_queue(connection=connection)
+    try:
+        closed = rq_worker.reap_on_start(queue)
+        assert extraction_id in closed
+        assert _job_row(database_url, extraction_id)["status"] == STATUS_FAILED
+
+        scheduled = queue.scheduled_job_registry.get_job_ids()
+        assert len(scheduled) == 1
+        from rq.job import Job
+
+        assert (
+            Job.fetch(scheduled[0], connection=connection).func_name
+            == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
+        )
+    finally:
+        queue.delete(delete_jobs=True)
+        connection.close()
+
+    row = _job_row(database_url, extraction_id)
+    assert row["error_code"] == "timeout"
+
+
+def test_reaper_job_reschedules_itself(
+    database_url: str, worker_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Задача реапера закрывает строки и ставит следующую цепочку в Redis."""
+    redis_url = os.environ.get("REDIS_TEST_URL")
+    if not redis_url:
+        pytest.skip("Для проверки реапера задайте REDIS_TEST_URL")
+    from redis import Redis
+
+    monkeypatch.setenv("REDIS_URL", redis_url)
+    monkeypatch.setenv("EXTRACTION_TIMEOUT", "60")
+    monkeypatch.setenv("RQ_EXTRACTION_QUEUE_NAME", f"extractions-reaper-{uuid4().hex[:8]}")
+    connection = Redis.from_url(redis_url, socket_connect_timeout=1.0)
+    try:
+        connection.ping()
+    except Exception as exc:  # pragma: no cover - зависит от окружения
+        connection.close()
+        pytest.skip(f"Redis недоступен по REDIS_TEST_URL: {exc}")
+
+    source = _write_docx(worker_env / "guidelines.docx", ["1. Шрифт 14 пт"])
+    extraction_id = _create_job(database_url, source)
+    _set_job(
+        database_url,
+        extraction_id,
+        status=STATUS_PROCESSING,
+        attempts=1,
+        stage="extract",
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+
+    queue = rq_queue.get_extraction_queue(connection=connection)
+    try:
+        result = reap_stale_extractions_job()
+        assert extraction_id in result["closed"]
+        assert result["count"] >= 1
+        scheduled = queue.scheduled_job_registry.get_job_ids()
+        assert len(scheduled) == 1
+        from rq.job import Job
+
+        assert (
+            Job.fetch(scheduled[0], connection=connection).func_name
+            == rq_queue.EXTRACTION_REAPER_JOB_FUNCTION
+        )
+    finally:
+        queue.delete(delete_jobs=True)
+        connection.close()

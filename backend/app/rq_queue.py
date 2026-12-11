@@ -48,6 +48,9 @@ EXTRACTION_FAILURE_CALLBACK = "app.extraction_jobs.mark_extraction_failure"
 #: Задача технического обслуживания: закрывает зависшие проверки.
 REAPER_JOB_FUNCTION = "app.jobs.reap_stale_checks_job"
 
+#: Задача технического обслуживания: закрывает зависшие извлечения правил.
+EXTRACTION_REAPER_JOB_FUNCTION = "app.extraction_jobs.reap_stale_extractions_job"
+
 #: Таймаут одной задачи реапера (сам он ходит только в PostgreSQL).
 REAPER_JOB_TIMEOUT = 120
 
@@ -224,8 +227,11 @@ def schedule_reaper(
     name: str | None = None,
     delay: float | None = None,
     job_id: str | None = None,
+    func: str = REAPER_JOB_FUNCTION,
+    description: str = "Реапер зависших проверок",
+    job_id_prefix: str = "checks-reaper-",
 ) -> Job | None:
-    """Планирует очередной запуск реапера зависших проверок.
+    """Планирует очередной запуск реапера зависших строк (`func`).
 
     Задача кладётся в отложенную очередь RQ (``enqueue_in``); чтобы она
     реально исполнилась, воркер должен работать с ``with_scheduler=True``.
@@ -238,7 +244,7 @@ def schedule_reaper(
     """
     target = queue or get_queue(connection=connection, url=url, name=name)
     seconds = reaper_interval() if delay is None else max(0.0, float(delay))
-    target_id = job_id or f"checks-reaper-{uuid4().hex[:12]}"
+    target_id = job_id or f"{job_id_prefix}{uuid4().hex[:12]}"
     try:
         if job_id:
             existing = _fetch_job(target.connection, target_id)
@@ -251,10 +257,10 @@ def schedule_reaper(
                 return existing
         job = target.enqueue_in(
             timedelta(seconds=seconds),
-            REAPER_JOB_FUNCTION,
+            func,
             job_id=target_id,
             job_timeout=REAPER_JOB_TIMEOUT,
-            description="Реапер зависших проверок",
+            description=description,
         )
     except _CONNECTION_ERRORS as exc:
         LOGGER.warning(
@@ -280,8 +286,9 @@ def ensure_reaper_scheduled(
     url: str | None = None,
     name: str | None = None,
     delay: float | None = None,
+    func: str = REAPER_JOB_FUNCTION,
 ) -> Job | None:
-    """Гарантирует ровно одну отложенную задачу реапера в очереди.
+    """Гарантирует ровно одну отложенную задачу реапера `func` в очереди.
 
     Планировщик RQ переносит отложенные задания в очередь, а сама задача
     реапера вызывает эту функцию после работы. Если цепочка уже существует
@@ -295,7 +302,7 @@ def ensure_reaper_scheduled(
                 existing = Job.fetch(job_id, connection=target.connection)
             except NoSuchJobError:
                 continue
-            if existing.func_name == REAPER_JOB_FUNCTION:
+            if existing.func_name == func:
                 LOGGER.debug("Цепочка реапера уже существует (job_id=%s)", job_id)
                 return existing
     except _CONNECTION_ERRORS as exc:
@@ -306,7 +313,53 @@ def ensure_reaper_scheduled(
         )
         return None
     return schedule_reaper(
-        queue=target, connection=target.connection, url=url, delay=delay
+        queue=target,
+        connection=target.connection,
+        url=url,
+        delay=delay,
+        func=func,
+    )
+
+
+def schedule_extraction_reaper(
+    *,
+    queue: Queue | None = None,
+    connection: Redis | None = None,
+    url: str | None = None,
+    name: str | None = None,
+    delay: float | None = None,
+    job_id: str | None = None,
+) -> Job | None:
+    """Планирует запуск реапера зависших извлечений правил."""
+    return schedule_reaper(
+        queue=queue,
+        connection=connection,
+        url=url,
+        name=name,
+        delay=delay,
+        job_id=job_id,
+        func=EXTRACTION_REAPER_JOB_FUNCTION,
+        description="Реапер зависших извлечений",
+        job_id_prefix="extractions-reaper-",
+    )
+
+
+def ensure_extraction_reaper_scheduled(
+    *,
+    queue: Queue | None = None,
+    connection: Redis | None = None,
+    url: str | None = None,
+    name: str | None = None,
+    delay: float | None = None,
+) -> Job | None:
+    """Гарантирует ровно одну отложенную задачу реапера извлечений."""
+    return ensure_reaper_scheduled(
+        queue=queue,
+        connection=connection,
+        url=url,
+        name=name,
+        delay=delay,
+        func=EXTRACTION_REAPER_JOB_FUNCTION,
     )
 
 

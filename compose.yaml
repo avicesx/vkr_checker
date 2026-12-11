@@ -124,7 +124,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile.extractor
-    command: ["python", "-m", "app.rq_worker", "--queue", "extractions", "--no-scheduler"]
+    command: ["python", "-m", "app.rq_worker", "--queue", "extractions"]
     environment:
       DATABASE_URL: postgresql+psycopg://vkr_checker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/vkr_checker_db
       UPLOAD_STORAGE_DIR: /app/data/uploads
@@ -133,6 +133,8 @@ services:
       EXTRACTION_MODEL: ${EXTRACTION_MODEL:-qwen3.5:4b}
       EXTRACTION_TIMEOUT: ${EXTRACTION_TIMEOUT:-10800}
       EXTRACTION_REQUEST_TIMEOUT: ${EXTRACTION_REQUEST_TIMEOUT:-300}
+      # Как часто реапер закрывает брошенные processing-извлечения (failed/timeout).
+      REAPER_INTERVAL: ${REAPER_INTERVAL:-60}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - uploads_data:/app/data/uploads

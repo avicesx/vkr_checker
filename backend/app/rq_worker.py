@@ -36,7 +36,7 @@ from typing import Sequence
 from redis import Redis
 from rq import Queue, Worker
 
-from . import jobs, rq_queue
+from . import extraction_jobs, jobs, rq_queue
 from .logging_config import configure_logging
 
 LOGGER = logging.getLogger("app.rq_worker")
@@ -62,13 +62,18 @@ def setup_logging(level: str = "INFO") -> None:
 
 
 def reap_on_start(queue: Queue) -> list[str]:
-    """Закрывает зависшие проверки при старте и создаёт цепочку реапера.
+    """Закрывает зависшие строки своей очереди и создаёт цепочку реапера.
 
-    RQ не вызывает ``on_failure``, если воркер убит (``AbandonedJobError``) или
-    задание снято с учёта, поэтому старт — это ещё одна гарантированная точка
-    реагирования. Ошибки базы не должны мешать воркеру подняться: пишем лог и
-    продолжаем (следующая попытка — у периодического реапера).
+    RQ не вызывает ``on_failure``, если воркер убит (``AbandonedJobError``,
+    OOM, SIGKILL) или задание снято с учёта, поэтому старт — ещё одна
+    гарантированная точка реагирования. Воркер ``extractions`` закрывает
+    брошенные извлечения по ``EXTRACTION_TIMEOUT``, воркер ``checks`` — проверки
+    по ``PROCESSING_TIMEOUT``. Ошибки базы не должны мешать воркеру подняться:
+    пишем лог и продолжаем (следующая попытка — у периодического реапера).
     """
+    if queue.name == rq_queue.extraction_queue_name():
+        return _reap_extractions_on_start(queue)
+
     closed: list[str] = []
     try:
         factory = jobs.get_session_factory()
@@ -85,6 +90,27 @@ def reap_on_start(queue: Queue) -> list[str]:
         else:
             LOGGER.info("Реапер при старте: зависших проверок нет")
     rq_queue.ensure_reaper_scheduled(queue=queue)
+    return closed
+
+
+def _reap_extractions_on_start(queue: Queue) -> list[str]:
+    """Закрывает брошенные извлечения и планирует их периодический реапер."""
+    closed: list[str] = []
+    try:
+        factory = jobs.get_session_factory()
+        with factory.begin() as session:
+            closed = extraction_jobs.reap_stale_extractions(session)
+    except Exception:  # noqa: BLE001 — старт воркера важнее уборки
+        LOGGER.exception("Реапер при старте не смог закрыть зависшие извлечения")
+    else:
+        if closed:
+            LOGGER.warning(
+                "Реапер при старте закрыл %s зависших извлечений как timeout",
+                len(closed),
+            )
+        else:
+            LOGGER.info("Реапер при старте: зависших извлечений нет")
+    rq_queue.ensure_extraction_reaper_scheduled(queue=queue)
     return closed
 
 
@@ -170,8 +196,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         return 2
 
     worker = Worker([queue], connection=queue.connection)
-    is_checks_queue = queue.name == rq_queue.queue_name()
-    if is_checks_queue:
+    if queue.name in {rq_queue.queue_name(), rq_queue.extraction_queue_name()}:
         reap_on_start(queue)
     LOGGER.info(
         "RQ-воркер запущен: очередь %s, redis %s, данных %s, планировщик %s",

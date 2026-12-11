@@ -50,9 +50,12 @@ RQ, состояние задач хранится в PostgreSQL. Compose под
 60 и 180 с исполняет планировщик RQ, после них — терминальный `failed`
 (а при превышении таймаута — `failed/timeout`);
 извлечение — `EXTRACTION_TIMEOUT` (10800 с, без повторов). Зависшие в
-`processing` строки (упавший воркер, перезапуск контейнера) закрывает реапер
-`app.jobs.reap_stale_checks_job` — при старте воркера и далее раз в
-`REAPER_INTERVAL` секунд. Ошибки
+`processing` строки закрывают реаперы: проверки — `app.jobs.reap_stale_checks_job`,
+извлечения — `app.extraction_jobs.reap_stale_extractions_job` (порог строго
+`EXTRACTION_TIMEOUT`, поэтому легитимное трёхчасовое извлечение не трогается).
+Оба запускаются при старте своего воркера и далее раз в `REAPER_INTERVAL`
+секунд; закрытая строка получает `failed/timeout` и повторно в очередь не
+ставится. Ошибки
 отдаются кодом и человеческим текстом: `queue_unavailable` (Redis недоступен,
 HTTP 503), `corrupted_docx`, `encrypted_docx`, `corrupted_pdf`, `parse_error`,
 `conversion_error`, `timeout`, `storage_error`; для извлечения —

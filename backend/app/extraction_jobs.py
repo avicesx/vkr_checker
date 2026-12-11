@@ -506,6 +506,112 @@ def _refresh_job(job: Any) -> None:
         )
 
 
+def reap_stale_extractions(
+    session: Any,
+    *,
+    timeout: float | None = None,
+) -> list[str]:
+    """Закрывает зависшие ``processing``-извлечения как терминальный ``failed/timeout``.
+
+    Реапер смотрит на ``extraction_job``, а не на RQ: если контейнер ``extractor``
+    убили (OOM, SIGKILL, ``AbandonedJobError``), колбэк ``on_failure`` не
+    вызывается и строка навсегда осталась бы ``processing``. Порог берётся из
+    :func:`app.rq_queue.extraction_timeout` (``EXTRACTION_TIMEOUT``, по умолчанию
+    3 ч), поэтому легитимное долгое извлечение не закрывается раньше времени.
+
+    UPDATE фехтуется статусом и тем же порогом ``started_at``: если строка уже
+    закрыта или её перехватила новая попытка, реапер ничего не меняет. Само
+    извлечение повторно в очередь не ставится — пользователь оформляет новый
+    ``POST``.
+
+    :returns: id закрытых извлечений (для лога и тестов).
+    """
+    resolved_timeout = extraction_timeout() if timeout is None else float(timeout)
+    stale_before = _now() - timedelta(seconds=resolved_timeout)
+    rows = session.execute(
+        select(
+            ExtractionJob.id,
+            func.coalesce(ExtractionJob.attempts, 0),
+        ).where(
+            ExtractionJob.status == statuses.STATUS_PROCESSING,
+            ExtractionJob.started_at.is_not(None),
+            ExtractionJob.started_at < stale_before,
+        )
+    ).all()
+    closed: list[str] = []
+    for extraction_id, attempts in rows:
+        result = session.execute(
+            update(ExtractionJob)
+            .where(
+                ExtractionJob.id == extraction_id,
+                ExtractionJob.status == statuses.STATUS_PROCESSING,
+                ExtractionJob.started_at.is_not(None),
+                ExtractionJob.started_at < stale_before,
+            )
+            .values(
+                status=statuses.STATUS_FAILED,
+                finished_at=_now(),
+                error_code=ExtractionTimeoutError.code,
+                error_message=EXTRACTION_TIMEOUT_MESSAGE,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if not result.rowcount:
+            continue
+        closed.append(str(extraction_id))
+        LOGGER.warning(
+            "Реапер: извлечение %s закрыто как timeout — processing дольше %s с "
+            "(попытка %s); воркер, вероятно, упал или превысил таймаут",
+            extraction_id,
+            int(round(resolved_timeout)),
+            attempts,
+            extra=structured_extra(
+                extraction_id=str(extraction_id),
+                stage="reaper",
+                status=statuses.STATUS_FAILED,
+                error_code=ExtractionTimeoutError.code,
+                attempts=int(attempts or 0),
+            ),
+        )
+    return closed
+
+
+def reap_stale_extractions_job() -> dict[str, Any]:
+    """RQ-задача обслуживания: закрыть зависшие извлечения и перепланировать себя.
+
+    Цепочка живёт в очереди ``extractions`` (``ensure_extraction_reaper_scheduled``)
+    и повторяется каждые ``REAPER_INTERVAL`` секунд. Сами извлечения реапер
+    заново не ставит: закрытая строка ждёт нового ``POST``.
+    """
+    closed: list[str] = []
+    try:
+        factory = get_session_factory()
+        with factory.begin() as session:
+            closed = reap_stale_extractions(session)
+        LOGGER.info(
+            "Реапер извлечений завершён: закрыто — %s",
+            len(closed),
+            extra=structured_extra(stage="reaper", closed=len(closed)),
+        )
+    finally:
+        _reschedule_extraction_reaper()
+    return {"closed": closed, "count": len(closed)}
+
+
+def _reschedule_extraction_reaper() -> None:
+    """Планирует следующий запуск реапера извлечений; ошибки Redis не роняют задание."""
+    try:
+        from rq import get_current_job
+
+        from app import rq_queue
+
+        current = get_current_job()
+        queue_name = current.origin if current is not None else rq_queue.extraction_queue_name()
+        rq_queue.ensure_extraction_reaper_scheduled(name=queue_name)
+    except Exception:  # noqa: BLE001 — обслуживание не должно ронять воркер
+        LOGGER.exception("Не удалось запланировать следующий запуск реапера извлечений")
+
+
 def mark_extraction_failure(
     job: Any,
     connection: Any,
@@ -514,12 +620,15 @@ def mark_extraction_failure(
     traceback: Any = None,
     attempt: int | None = None,
 ) -> None:
-    """Колбэк RQ ``on_failure(job, connection, type, value, tb)`` для таймаута.
+    """Колбэк RQ ``on_failure(job, connection, type, value, tb)``.
 
-    RQ прерывает задание по ``job_timeout`` (``EXTRACTION_TIMEOUT``), и только
-    этот колбэк знает, что причина — таймаут: воркер не успевает записать
-    ошибку сам. Остальные исключения уже закрыл :func:`run_extraction_job`,
-    поэтому здесь они пропускаются.
+    Вызывается для таймаута (``JobTimeoutException``), жёсткой гибели воркера
+    (``AbandonedJobError``: OOM, SIGKILL, рестарт контейнера) и любого другого
+    исключения. Если строку ещё не закрыл :func:`run_extraction_job` (она всё
+    ещё ``processing`` и ``attempts`` совпадает), ставится ``failed/timeout``:
+    с точки зрения пользователя извлечение прервалось, а не завершилось
+    ошибкой данных. Нормальные ошибки уже закрыты воркером, и фехтование не
+    даёт колбэку перезаписать их.
 
     Запись фехтуется: терминальный ``failed`` ставится только если строка всё
     ещё ``processing`` и её ``attempts`` совпадают с попыткой упавшего
@@ -527,11 +636,7 @@ def mark_extraction_failure(
     чужой попытки. Номер попытки берётся из аргумента или ``job.meta`` (его
     сохраняет :func:`run_extraction_job`); без токена статус не меняется.
     """
-    try:
-        from rq.timeouts import JobTimeoutException
-    except Exception:  # pragma: no cover - rq обязателен для воркера
-        return
-    if not exc_type or not issubclass(exc_type, JobTimeoutException):
+    if exc_type is None:
         return
 
     extraction_id = (
