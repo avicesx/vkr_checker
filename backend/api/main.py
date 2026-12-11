@@ -16,7 +16,11 @@ from fastapi.responses import FileResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.database import create_database_engine, create_session_factory
-from app.errors import QUEUE_UNAVAILABLE_CODE, QUEUE_UNAVAILABLE_MESSAGE
+from app.errors import (
+    EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE,
+    QUEUE_UNAVAILABLE_CODE,
+    QUEUE_UNAVAILABLE_MESSAGE,
+)
 from app.logging_config import configure_logging
 
 from .admin import router as admin_router
@@ -446,11 +450,11 @@ def create_app(
                 extraction_store.mark_enqueue_failed,
                 str(extraction.id),
                 str(code or QUEUE_UNAVAILABLE_CODE),
-                QUEUE_UNAVAILABLE_MESSAGE,
+                EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE,
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=QUEUE_UNAVAILABLE_MESSAGE,
+                detail=EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE,
             ) from exc
         return extraction
 

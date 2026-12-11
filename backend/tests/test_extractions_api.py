@@ -23,13 +23,17 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 
 from api.main import create_app
 from app.database import create_database_engine
-from app.errors import QUEUE_UNAVAILABLE_MESSAGE, QueueUnavailableError
+from app.errors import (
+    EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE,
+    EXTRACTION_QUEUE_UNAVAILABLE_NEXT_STEP,
+    QueueUnavailableError,
+)
 from app.migrations import apply_migrations
 from app.models import ExtractionJob
 
@@ -382,7 +386,8 @@ def test_enqueue_failure_marks_failed_and_returns_503(
         )
 
         assert response.status_code == 503
-        assert response.json()["detail"] == QUEUE_UNAVAILABLE_MESSAGE
+        assert response.json()["detail"] == EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE
+        assert "Проверк" not in response.json()["detail"]
 
         status_response = client.get(
             f"/api/v1/extractions/{_last_extraction_id(storage_dir)}"
@@ -392,10 +397,67 @@ def test_enqueue_failure_marks_failed_and_returns_503(
     assert body["status"] == "failed"
     assert body["status_label"] == "ошибка"
     assert body["error_code"] == "queue_unavailable"
-    assert body["error_message"] == QUEUE_UNAVAILABLE_MESSAGE
-    assert body["error_next_step"]
+    assert body["error_message"] == EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE
+    assert body["error_next_step"] == EXTRACTION_QUEUE_UNAVAILABLE_NEXT_STEP
     assert body["retryable"] is True
     assert body["result_available"] is False
+
+
+def test_closed_redis_port_returns_extraction_specific_503(
+    storage_dir: Path, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """мёртвый Redis: 503 говорит про извлечение, строка failed, attempts=0"""
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    application = create_app(
+        storage_dir,
+        database_url=database_url,
+        admin_token="test-admin-token",
+        enqueuer=lambda check_id: None,
+    )
+    with TestClient(application) as client:
+        response = client.post(
+            "/api/v1/extractions",
+            files={
+                "guidelines": (
+                    "methodic.docx",
+                    _docx_bytes(),
+                    "application/octet-stream",
+                )
+            },
+        )
+
+        assert response.status_code == 503
+        detail = response.json()["detail"]
+        assert detail == EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE
+        assert "Проверк" not in detail
+
+        extraction_id = _last_extraction_id(storage_dir)
+        status_response = client.get(f"/api/v1/extractions/{extraction_id}")
+
+    body = status_response.json()
+    assert body["status"] == "failed"
+    assert body["error_code"] == "queue_unavailable"
+    assert body["error_message"] == EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE
+    assert body["error_next_step"] == EXTRACTION_QUEUE_UNAVAILABLE_NEXT_STEP
+    assert body["retryable"] is True
+
+    engine = create_database_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(
+                select(
+                    ExtractionJob.attempts,
+                    ExtractionJob.status,
+                    ExtractionJob.error_code,
+                    ExtractionJob.error_message,
+                ).where(ExtractionJob.id == extraction_id)
+            ).one()
+    finally:
+        engine.dispose()
+    assert row.attempts == 0
+    assert row.status == "failed"
+    assert row.error_code == "queue_unavailable"
+    assert row.error_message == EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE
 
 
 def _last_extraction_id(storage_dir: Path) -> str:

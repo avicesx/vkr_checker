@@ -29,6 +29,19 @@ QUEUE_UNAVAILABLE_MESSAGE = (
     "Проверка не поставлена в очередь — попробуйте отправить её позже."
 )
 
+#: Текст недоступности очереди для извлечения правил: та же причина, но
+#: сообщение говорит про извлечение, а не про проверку.
+EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE = (
+    "Не удалось поставить извлечение правил в очередь. "
+    "Сервис очереди недоступен, повторите позже."
+)
+
+#: Что делать пользователю, если очередь извлечений недоступна.
+EXTRACTION_QUEUE_UNAVAILABLE_NEXT_STEP = (
+    "Повторите запрос через минуту; если ошибка повторится, "
+    "сообщите администратору."
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ErrorSpec:
@@ -272,6 +285,18 @@ def error_message(code: str | None) -> str:
 def error_next_step(code: str | None) -> str:
     """Что пользователю делать дальше при этой ошибке."""
     return error_spec(code).next_step
+
+
+def extraction_error_next_step(code: str | None) -> str:
+    """Следующий шаг для ошибки извлечения правил.
+
+    Код ``queue_unavailable`` общий с проверками, но для извлечения
+    формулировки говорят про извлечение, поэтому очередь извлечений даёт
+    свой текст, а остальные коды берут общий каталог.
+    """
+    if str(code or "").strip() == QUEUE_UNAVAILABLE_CODE:
+        return EXTRACTION_QUEUE_UNAVAILABLE_NEXT_STEP
+    return error_next_step(code)
 
 
 def error_retryable(code: str | None) -> bool:
