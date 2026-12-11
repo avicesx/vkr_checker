@@ -939,7 +939,7 @@
             }
           },
           "503": {
-            "description": "Хранилище базы данных не настроено",
+            "description": "Хранилище или очередь Redis недоступны",
             "content": {
               "application/json": {
                 "schema": {

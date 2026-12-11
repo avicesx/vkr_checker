@@ -77,6 +77,9 @@ def _client(tmp_path: Path) -> TestClient:
             tmp_path / "store",
             database_url=_database_url(),
             admin_token="test-admin-token",
+            # Контрактные тесты API не требуют Redis: постановка в очередь
+            # подменяется заглушкой, проверяется ответ и строка в PostgreSQL.
+            enqueuer=lambda check_id: None,
         )
     )
 

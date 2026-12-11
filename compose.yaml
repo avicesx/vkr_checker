@@ -17,6 +17,19 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    restart: unless-stopped
+
   api:
     build:
       context: ./backend
@@ -24,6 +37,8 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://vkr_checker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/vkr_checker_db
       UPLOAD_STORAGE_DIR: /app/data/uploads
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      PROCESSING_TIMEOUT: ${PROCESSING_TIMEOUT:-600}
     ports:
       - "8000:8000"
     volumes:
@@ -49,12 +64,11 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: ["python", "-m", "app.worker"]
+    command: ["python", "-m", "app.rq_worker"]
     environment:
       DATABASE_URL: postgresql+psycopg://vkr_checker:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/vkr_checker_db
       UPLOAD_STORAGE_DIR: /app/data/uploads
-      POLL_INTERVAL: ${POLL_INTERVAL:-2}
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       PROCESSING_TIMEOUT: ${PROCESSING_TIMEOUT:-600}
       CHECK_TIMEOUT: ${CHECK_TIMEOUT:-300}
       ARTIFACT_DIR: ${ARTIFACT_DIR:-/app/data/uploads/results}
@@ -63,9 +77,10 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      api:
+      redis:
         condition: service_healthy
-    stop_grace_period: 30s
+    # RQ дорабатывает текущую проверку по SIGTERM: даём ей PROCESSING_TIMEOUT.
+    stop_grace_period: 620s
     restart: unless-stopped
 
 volumes:

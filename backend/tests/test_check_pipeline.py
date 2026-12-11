@@ -27,7 +27,7 @@ from sqlalchemy.exc import ProgrammingError
 import services.check_pipeline as check_pipeline
 from annotation.models import AnnotationError
 from api.storage import CheckStore
-from app import queue
+from app import jobs
 from app.artifact_names import user_report_filename
 from app.database import create_database_engine, create_session_factory
 from app.migrations import apply_migrations
@@ -398,31 +398,22 @@ def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> N
     check_id = _new_check(session_factory, storage_dir, source)
 
     with session_factory.begin() as session:
-        first = queue.claim_next(session)
-    assert first is not None and first.attempts == 1
+        first = jobs.start_attempt(session, check_id, timeout=600)
+    assert first == 1
 
     with session_factory.begin() as session:
         check = session.get(UploadedCheck, check_id)
         assert check is not None
         check.started_at = datetime.now(timezone.utc) - timedelta(minutes=11)
     with session_factory.begin() as session:
-        recovery = queue.requeue_stale(session, timedelta(minutes=10))
-    assert recovery.requeued == (check_id,)
-
-    # Снимаем паузу повтора, чтобы второй захват состоялся сразу.
-    with session_factory.begin() as session:
-        check = session.get(UploadedCheck, check_id)
-        assert check is not None
-        check.next_attempt_at = datetime.now(timezone.utc)
-    with session_factory.begin() as session:
-        second = queue.claim_next(session)
-    assert second is not None and second.attempts == 2
+        second = jobs.start_attempt(session, check_id, timeout=600)
+    assert second == 2
 
     winner = run_check(
         check_id,
         session_factory,
         storage_dir,
-        expected_attempt=second.attempts,
+        expected_attempt=second,
     )
     assert winner.status == "completed"
 
@@ -438,7 +429,7 @@ def test_stale_attempt_cannot_overwrite_winner(pipeline_db, tmp_path: Path) -> N
             check_id,
             session_factory,
             storage_dir,
-            expected_attempt=first.attempts,
+            expected_attempt=first,
         )
 
     state = _check_state(session_factory, check_id)
@@ -472,8 +463,8 @@ def test_ownership_lost_before_publication_keeps_target(
     check_id = _new_check(session_factory, storage_dir, source)
 
     with session_factory.begin() as session:
-        claimed = queue.claim_next(session)
-    assert claimed is not None and claimed.attempts == 1
+        claimed = jobs.start_attempt(session, check_id, timeout=600)
+    assert claimed == 1
 
     final_dir = _results_dir(storage_dir, check_id)
     final_dir.mkdir(parents=True)
@@ -498,7 +489,7 @@ def test_ownership_lost_before_publication_keeps_target(
             check_id,
             session_factory,
             storage_dir,
-            expected_attempt=claimed.attempts,
+            expected_attempt=claimed,
         )
 
     assert sentinel.read_bytes() == b"winner-artifact"
@@ -506,7 +497,7 @@ def test_ownership_lost_before_publication_keeps_target(
     assert _findings(session_factory, check_id) == []
     state = _check_state(session_factory, check_id)
     assert state.status == "processing"
-    assert state.attempts == claimed.attempts + 1
+    assert state.attempts == claimed + 1
     staging = [
         item
         for item in (storage_dir / "results").iterdir()

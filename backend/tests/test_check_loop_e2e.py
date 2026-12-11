@@ -1,9 +1,11 @@
-"""Сквозной цикл проверки: загрузка через API, один шаг воркера, артефакты.
+"""Сквозной цикл проверки через RQ: API → Redis → воркер → PostgreSQL.
 
-Тесты работают на временной PostgreSQL рядом с ``TEST_DATABASE_URL`` и поднимают
-настоящий пайплайн ``services.check_pipeline.run_check``. Воркер запускается
-в том же процессе, что и ``TestClient``, поэтому проверяется именно связка
-API → очередь → пайплайн → API, без docker и фоновых процессов.
+Тесты работают на временной PostgreSQL рядом с ``TEST_DATABASE_URL`` и на
+настоящем Redis из ``REDIS_TEST_URL`` (отдельный номер базы). Воркер
+``SimpleWorker`` запускается в burst-режиме в том же процессе, поэтому
+проверяется именно связка API → RQ → пайплайн → API без docker и фоновых
+процессов. Если Redis не настроен или недоступен, тесты пропускаются с явной
+причиной — реальные ошибки пайплайна не маскируются.
 """
 
 from __future__ import annotations
@@ -16,18 +18,22 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from redis.exceptions import RedisError
+from rq import Queue, SimpleWorker
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 
 from api.main import create_app
-from app import queue
+from app import jobs, statuses
 from app.database import create_database_engine, create_session_factory
+from app.errors import QUEUE_UNAVAILABLE_MESSAGE, QueueUnavailableError
 from app.migrations import apply_migrations
 from app.models import Finding, UploadedCheck
-from app.worker import CheckWorker
+from app.rq_queue import create_connection, enqueue_check
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+REDIS_TEST_URL = os.environ.get("REDIS_TEST_URL")
 MANUAL_TEST_DIR = Path(__file__).resolve().parent.parent / "manual_test"
 THESIS = "3.docx"
 GUIDELINES = "2.docx"
@@ -86,6 +92,50 @@ def storage_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "storage"
     directory.mkdir()
     return directory
+
+
+@pytest.fixture()
+def rq_queue(e2e_database_url: str, storage_dir: Path, monkeypatch) -> Queue:
+    """Тестовая очередь RQ и env, которые читает ``app.jobs``."""
+    if not REDIS_TEST_URL:
+        pytest.skip("Для сквозного RQ-теста задайте REDIS_TEST_URL (например, redis://localhost:6379/15)")
+    connection = create_connection(REDIS_TEST_URL, socket_connect_timeout=1.0)
+    try:
+        connection.ping()
+    except RedisError as exc:
+        connection.close()
+        pytest.skip(f"Redis недоступен по REDIS_TEST_URL: {exc}")
+    queue = Queue(f"checks-e2e-{uuid4().hex[:8]}", connection=connection)
+    monkeypatch.setenv("DATABASE_URL", e2e_database_url)
+    monkeypatch.setenv("UPLOAD_STORAGE_DIR", str(storage_dir))
+    monkeypatch.setenv("REDIS_URL", REDIS_TEST_URL)
+    monkeypatch.setenv("PROCESSING_TIMEOUT", "600")
+    jobs.dispose_engines()
+    try:
+        yield queue
+    finally:
+        queue.delete(delete_jobs=True)
+        connection.close()
+        jobs.dispose_engines()
+
+
+def _app(storage_dir: Path, database_url: str, queue: Queue):
+    """Приложение с реальной постановкой проверок в тестовую очередь."""
+
+    def enqueuer(check_id: str) -> None:
+        enqueue_check(check_id, queue=queue)
+
+    return create_app(
+        storage_dir=storage_dir,
+        database_url=database_url,
+        enqueuer=enqueuer,
+    )
+
+
+def _work(queue: Queue) -> None:
+    """Обрабатывает очередь до опустошения в том же процессе."""
+    worker = SimpleWorker([queue], connection=queue.connection)
+    assert worker.work(burst=True) is True
 
 
 def _require_document(filename: str) -> Path:
@@ -147,22 +197,18 @@ def _stored_path(session_factory, check_id: str, field: str) -> Path:
         return Path(getattr(check, field))
 
 
-def test_upload_worker_completes_and_serves_artifacts(
-    e2e_database_url: str, storage_dir: Path
+def test_upload_enqueues_and_worker_completes(
+    e2e_database_url: str, storage_dir: Path, rq_queue: Queue
 ) -> None:
-    """Загрузка → шаг воркера → completed → отчёт и размеченный файл доступны."""
-    application = create_app(storage_dir=storage_dir, database_url=e2e_database_url)
+    """Загрузка → задание в Redis → шаг воркера → completed и артефакты."""
+    application = _app(storage_dir, e2e_database_url, rq_queue)
     with TestClient(application) as client:
         payload = _upload(client)
         check_id = payload["id"]
         assert payload["total_findings"] == 0
+        assert check_id in rq_queue.job_ids
 
-        worker = CheckWorker(
-            application.state.session_factory,
-            storage_dir=storage_dir,
-            poll_interval=0.01,
-        )
-        assert worker.run_once() is True
+        _work(rq_queue)
 
         status_response = client.get(f"/api/v1/checks/{check_id}")
         assert status_response.status_code == 200
@@ -204,12 +250,12 @@ def test_upload_worker_completes_and_serves_artifacts(
 
 
 def test_pdf_thesis_passes_full_check_loop(
-    e2e_database_url: str, storage_dir: Path
+    e2e_database_url: str, storage_dir: Path, rq_queue: Queue
 ) -> None:
-    """PDF-ВКР проходит загрузку, воркер, отчёт и скачивание PDF-артефакта."""
+    """PDF-ВКР проходит загрузку, RQ-воркер, отчёт и скачивание PDF-артефакта."""
     pymupdf = pytest.importorskip("pymupdf")
     source = _require_document(PDF_THESIS)
-    application = create_app(storage_dir=storage_dir, database_url=e2e_database_url)
+    application = _app(storage_dir, e2e_database_url, rq_queue)
     with TestClient(application) as client:
         payload = _upload(client, thesis_name=PDF_THESIS)
         check_id = payload["id"]
@@ -221,12 +267,7 @@ def test_pdf_thesis_passes_full_check_loop(
         assert thesis_path.name == "thesis.pdf"
         assert thesis_path.parent == storage_dir / "files" / check_id
 
-        worker = CheckWorker(
-            application.state.session_factory,
-            storage_dir=storage_dir,
-            poll_interval=0.01,
-        )
-        assert worker.run_once() is True
+        _work(rq_queue)
 
         status = client.get(f"/api/v1/checks/{check_id}").json()
         assert status["status"] == "completed"
@@ -270,27 +311,24 @@ def test_pdf_thesis_passes_full_check_loop(
 
 
 def test_rerun_does_not_duplicate_findings(
-    e2e_database_url: str, storage_dir: Path
+    e2e_database_url: str, storage_dir: Path, rq_queue: Queue
 ) -> None:
-    """Повторная постановка в очередь заменяет находки, а не добавляет новые."""
-    application = create_app(storage_dir=storage_dir, database_url=e2e_database_url)
+    """Повторная постановка в RQ заменяет находки, а не добавляет новые."""
+    application = _app(storage_dir, e2e_database_url, rq_queue)
     with TestClient(application) as client:
         check_id = _upload(client)["id"]
-        worker = CheckWorker(
-            application.state.session_factory,
-            storage_dir=storage_dir,
-            poll_interval=0.01,
-        )
-        assert worker.run_once() is True
+        _work(rq_queue)
         first = _finding_count(application.state.session_factory, check_id)
         assert first == EXPECTED_FINDINGS
 
         with application.state.session_factory.begin() as session:
-            assert queue.enqueue(session, check_id) is True
-        assert worker.run_once() is True
+            assert jobs.reset_for_rerun(session, check_id) is True
+        enqueue_check(check_id, queue=rq_queue)
+        _work(rq_queue)
 
         status = client.get(f"/api/v1/checks/{check_id}").json()
         assert status["status"] == "completed"
+        assert status["attempts"] == 1
         assert status["total_findings"] == EXPECTED_FINDINGS
         second = _finding_count(application.state.session_factory, check_id)
         assert second == first == EXPECTED_FINDINGS
@@ -307,10 +345,10 @@ def test_rerun_does_not_duplicate_findings(
 
 
 def test_broken_thesis_fails_with_parse_error(
-    e2e_database_url: str, storage_dir: Path
+    e2e_database_url: str, storage_dir: Path, rq_queue: Queue
 ) -> None:
     """Битый файл даёт failed/parse_error, текст ошибки и недоступные артефакты."""
-    application = create_app(storage_dir=storage_dir, database_url=e2e_database_url)
+    application = _app(storage_dir, e2e_database_url, rq_queue)
     with TestClient(application) as client:
         check_id = _upload(client)["id"]
         thesis_path = _stored_path(
@@ -318,12 +356,7 @@ def test_broken_thesis_fails_with_parse_error(
         )
         thesis_path.write_bytes(b"this is definitely not a docx package")
 
-        worker = CheckWorker(
-            application.state.session_factory,
-            storage_dir=storage_dir,
-            poll_interval=0.01,
-        )
-        assert worker.run_once() is True
+        _work(rq_queue)
 
         status_response = client.get(f"/api/v1/checks/{check_id}")
         assert status_response.status_code == 200
@@ -341,3 +374,45 @@ def test_broken_thesis_fails_with_parse_error(
         assert client.get(f"/api/v1/checks/{check_id}/report").status_code == 409
         assert client.get(f"/api/v1/checks/{check_id}/annotated").status_code == 409
         assert _finding_count(application.state.session_factory, check_id) == 0
+
+
+def test_queue_unavailable_returns_503_and_marks_check_failed(
+    e2e_database_url: str, storage_dir: Path
+) -> None:
+    """Недоступный Redis: 503 с русским текстом, строка не остаётся в очереди."""
+
+    def unavailable(check_id: str) -> None:
+        raise QueueUnavailableError(QUEUE_UNAVAILABLE_MESSAGE)
+
+    application = create_app(
+        storage_dir=storage_dir,
+        database_url=e2e_database_url,
+        enqueuer=unavailable,
+    )
+    with TestClient(application) as client:
+        thesis = _require_document(THESIS)
+        guidelines = _require_document(GUIDELINES)
+        with thesis.open("rb") as thesis_file, guidelines.open("rb") as guidelines_file:
+            response = client.post(
+                "/api/v1/checks",
+                files={
+                    "thesis": (thesis.name, thesis_file, _media_type(thesis)),
+                    "guidelines": (
+                        guidelines.name,
+                        guidelines_file,
+                        _media_type(guidelines),
+                    ),
+                },
+            )
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"] == QUEUE_UNAVAILABLE_MESSAGE
+        assert "Redis" in response.json()["detail"]
+
+    with application.state.session_factory() as session:
+        check = session.scalars(
+            select(UploadedCheck).order_by(UploadedCheck.created_at.desc())
+        ).first()
+    assert check is not None
+    assert check.status == statuses.STATUS_FAILED
+    assert check.error_code == "queue_unavailable"
+    assert check.error_message == QUEUE_UNAVAILABLE_MESSAGE

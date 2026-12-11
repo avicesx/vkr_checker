@@ -1,9 +1,14 @@
-"""Тесты очереди проверок и воркера на тестовой PostgreSQL.
+"""Тесты RQ-очереди проверок: Redis, задания, воркер и переходы статусов.
 
-Модуль создаёт временную базу рядом с ``TEST_DATABASE_URL``, применяет
-миграции и удаляет её после прогона. Без ``TEST_DATABASE_URL`` тесты
-пропускаются. Основная проверка гонки — два соединения: пока первое держит
-блокировку строки, второе не должно получить ту же задачу.
+Модуль создаёт временную базу рядом с ``TEST_DATABASE_URL`` и использует
+настоящий Redis из ``REDIS_TEST_URL`` (отдельный номер базы). Без этих
+переменных тесты пропускаются с явной причиной: ошибки подключения в тестах
+не маскируются.
+
+Проверяется поведение очереди: ``POST`` в API ставит задание, воркер в
+burst-режиме доводит проверку до ``completed``, ошибка пайплайна даёт
+``failed`` с кодом и повтором RQ, зависшая попытка забирается повторно, а
+таймаут закрывает строку терминальным ``failed``.
 """
 
 from __future__ import annotations
@@ -12,29 +17,36 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from redis.exceptions import RedisError
+from rq import Queue, SimpleWorker
+from rq.job import Job, JobStatus
+from rq.registry import ScheduledJobRegistry
+from rq.timeouts import JobTimeoutException
+from sqlalchemy import func, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 
-from app import queue
+from app import jobs, statuses
 from app.database import create_database_engine, create_session_factory
+from app.errors import QUEUE_UNAVAILABLE_MESSAGE, QueueUnavailableError
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
-from app.worker import CheckWorker
+from app.rq_queue import create_connection, enqueue_check
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+REDIS_TEST_URL = os.environ.get("REDIS_TEST_URL")
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
 pytestmark = pytest.mark.skipif(
     not TEST_DATABASE_URL,
-    reason="Для тестов очереди задайте TEST_DATABASE_URL PostgreSQL",
+    reason="Для тестов RQ-очереди задайте TEST_DATABASE_URL PostgreSQL",
 )
 
 
@@ -44,7 +56,7 @@ def database_url() -> str:
     url = make_url(TEST_DATABASE_URL or "")
     if not url.database:
         pytest.skip("TEST_DATABASE_URL не содержит имени базы")
-    name = f"{url.database}_queue_{uuid4().hex[:8]}"
+    name = f"{url.database}_rq_{uuid4().hex[:8]}"
     if not re.fullmatch(r"[a-z0-9_]+", name):
         pytest.skip("Имя базы из TEST_DATABASE_URL не подходит для временной")
     temporary_url = url.set(database=name).render_as_string(hide_password=False)
@@ -92,12 +104,51 @@ def session_factory(engine):
     return create_session_factory(engine)
 
 
+@pytest.fixture()
+def redis_connection():
+    """Подключение к тестовому Redis; без него тесты пропускаются."""
+    if not REDIS_TEST_URL:
+        pytest.skip("Для тестов RQ задайте REDIS_TEST_URL (например, redis://localhost:6379/15)")
+    connection = create_connection(REDIS_TEST_URL, socket_connect_timeout=1.0)
+    try:
+        connection.ping()
+    except RedisError as exc:
+        connection.close()
+        pytest.skip(f"Redis недоступен по REDIS_TEST_URL: {exc}")
+    yield connection
+    connection.close()
+
+
+@pytest.fixture()
+def checks_queue(redis_connection):
+    """Уникальная очередь задания на тест; после теста удаляется."""
+    name = f"checks-test-{uuid4().hex[:8]}"
+    queue = Queue(name, connection=redis_connection)
+    yield queue
+    queue.delete(delete_jobs=True)
+
+
+@pytest.fixture()
+def job_env(monkeypatch, database_url: str, tmp_path: Path):
+    """Env-переменные, которые читает ``app.jobs`` при выполнении задания."""
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("UPLOAD_STORAGE_DIR", str(storage))
+    monkeypatch.setenv("PROCESSING_TIMEOUT", "600")
+    monkeypatch.setenv("REDIS_URL", REDIS_TEST_URL or "")
+    jobs.dispose_engines()
+    yield storage
+    jobs.dispose_engines()
+
+
 def _insert_check(
     engine,
     *,
-    status: str = "uploaded",
+    status: str = "queued",
     attempts: int = 0,
     started_at: datetime | None = None,
+    error_message: str | None = None,
 ) -> str:
     """Вставляет запись проверки в нужном состоянии очереди."""
     check_id = str(uuid4())
@@ -106,25 +157,18 @@ def _insert_check(
             text(
                 "INSERT INTO upload_check (id, status, created_at, thesis_filename, "
                 "thesis_path, guidelines_filename, guidelines_path, attempts, "
-                "started_at) VALUES (:id, :status, now(), 'thesis.docx', "
-                "'/data/thesis.docx', 'guide.docx', '/data/guide.docx', "
-                ":attempts, :started_at)"
+                "started_at, error_message) VALUES (:id, :status, now(), "
+                "'thesis.docx', '/data/thesis.docx', 'guide.docx', "
+                "'/data/guide.docx', :attempts, :started_at, :error_message)"
             ),
             {
                 "id": check_id,
                 "status": status,
                 "attempts": attempts,
                 "started_at": started_at,
+                "error_message": error_message,
             },
         )
-    return check_id
-
-
-def _queued_check(engine) -> str:
-    """Вставляет проверку и ставит её в очередь через ``enqueue``."""
-    check_id = _insert_check(engine)
-    with create_session_factory(engine).begin() as session:
-        assert queue.enqueue(session, check_id) is True
     return check_id
 
 
@@ -139,484 +183,270 @@ def _age_started_at(engine, check_id: str, age: timedelta) -> None:
     """Сдвигает начало обработки в прошлое, имитируя зависшую задачу."""
     with engine.begin() as connection:
         connection.execute(
-            text(
-                "UPDATE upload_check SET started_at = now() - :age WHERE id = :id"
-            ),
+            text("UPDATE upload_check SET started_at = now() - :age WHERE id = :id"),
             {"age": age, "id": check_id},
         )
 
 
-def test_enqueue_marks_check_queued_and_resets_attempts(engine, session_factory) -> None:
-    """Постановка в очередь заполняет queued_at и сбрасывает счётчик попыток."""
-    check_id = _insert_check(engine, status="failed", attempts=2)
+def _completed_runner(check_id: str, factory, storage_dir, *, expected_attempt: int):
+    """Фейковый пайплайн: фиксирует завершение под fencing-токеном."""
 
-    with session_factory.begin() as session:
-        assert queue.enqueue(session, check_id) is True
-
-    row = _row(engine, check_id)
-    assert row["status"] == "queued"
-    assert row["queued_at"] is not None
-    assert row["attempts"] == 0
-    assert row["error_code"] is None
-    assert row["error_message"] is None
-
-    with session_factory.begin() as session:
-        assert queue.enqueue(session, str(uuid4())) is False
-
-
-@pytest.mark.parametrize("terminal_status", ["failed", "completed"])
-def test_enqueue_clears_previous_result_fields(
-    engine, session_factory, terminal_status: str
-) -> None:
-    """Повторная постановка стирает результат и ошибки прошлого запуска."""
-    check_id = _insert_check(engine, status=terminal_status, attempts=2)
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                "UPDATE upload_check SET total_findings = 4, error_count = 1, "
-                "warning_count = 2, advice_count = 1, unchecked_count = 1, "
-                "report_path = '/data/results/report.json', "
-                "annotated_path = '/data/results/annotated.docx', "
-                "parse_mode = 'docx_only', ruleset_id = '5.3.0', "
-                "error_code = 'parse_error', error_message = 'старая ошибка', "
-                "stage = 'annotation' WHERE id = :id"
-            ),
-            {"id": check_id},
-        )
-
-    with session_factory.begin() as session:
-        assert queue.enqueue(session, check_id) is True
-
-    row = _row(engine, check_id)
-    assert row["status"] == "queued"
-    assert row["attempts"] == 0
-    assert row["total_findings"] == 0
-    assert row["error_count"] == 0
-    assert row["warning_count"] == 0
-    assert row["advice_count"] == 0
-    assert row["unchecked_count"] == 0
-    assert row["report_path"] is None
-    assert row["annotated_path"] is None
-    assert row["parse_mode"] is None
-    assert row["ruleset_id"] is None
-    assert row["error_code"] is None
-    assert row["error_message"] is None
-    assert row["stage"] is None
-    assert row["started_at"] is None
-    assert row["finished_at"] is None
-    assert row["next_attempt_at"] is None
-
-
-def test_claim_is_exclusive_for_two_connections(engine, session_factory) -> None:
-    """Пока одна транзакция держит строку, вторая не получает ту же задачу."""
-    check_id = _queued_check(engine)
-    first = session_factory()
-    second = session_factory()
-    try:
-        claimed = queue.claim_next(first)
-        assert claimed is not None
-        assert claimed.id == check_id
-        assert claimed.attempts == 1
-
-        # Первое соединение ещё не зафиксировало захват: строка заблокирована,
-        # поэтому SKIP LOCKED должен пропустить её и вернуть None.
-        assert queue.claim_next(second) is None
-
-        first.commit()
-        assert queue.claim_next(second) is None
-    finally:
-        first.close()
-        second.close()
-
-    assert _row(engine, check_id)["status"] == "processing"
-
-
-def test_parallel_claims_have_exactly_one_winner(engine, session_factory) -> None:
-    """Два потока одновременно претендуют на одну задачу: выигрывает ровно один."""
-    check_id = _queued_check(engine)
-    barrier = threading.Barrier(2)
-    results: list[queue.ClaimedCheck | None] = []
-    errors: list[BaseException] = []
-    lock = threading.Lock()
-
-    def claim() -> None:
-        try:
-            barrier.wait(timeout=10)
-            with session_factory.begin() as session:
-                item = queue.claim_next(session)
-            with lock:
-                results.append(item)
-        except BaseException as exc:  # noqa: BLE001 — ошибку покажем в тесте
-            with lock:
-                errors.append(exc)
-
-    threads = [threading.Thread(target=claim) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=20)
-
-    assert not errors, errors
-    assert len(results) == 2
-    winners = [item for item in results if item is not None]
-    assert len(winners) == 1
-    assert winners[0].id == check_id
-    assert _row(engine, check_id)["attempts"] == 1
-
-
-def test_claim_returns_none_for_empty_queue(engine, session_factory) -> None:
-    """Пустая очередь не выдаёт задачу."""
-    with session_factory.begin() as session:
-        assert queue.claim_next(session) is None
-
-
-def test_requeue_stale_returns_hung_check(engine, session_factory) -> None:
-    """Зависшая задача возвращается в очередь с паузой до следующей попытки."""
-    check_id = _queued_check(engine)
-    with session_factory.begin() as session:
-        assert queue.claim_next(session) is not None
-    _age_started_at(engine, check_id, timedelta(minutes=11))
-
-    with session_factory.begin() as session:
-        recovery = queue.requeue_stale(session, timedelta(minutes=10))
-
-    assert recovery.requeued == (check_id,)
-    assert recovery.failed == ()
-    row = _row(engine, check_id)
-    assert row["status"] == "queued"
-    assert row["attempts"] == 1
-    assert row["started_at"] is None
-    assert row["next_attempt_at"] is not None
-    assert row["next_attempt_at"] > datetime.now(timezone.utc)
-
-    # Пауза не истекла, поэтому задача ещё не выдаётся повторно.
-    with session_factory.begin() as session:
-        assert queue.claim_next(session) is None
-
-
-def test_requeue_stale_fails_check_after_three_attempts(engine, session_factory) -> None:
-    """После третьей попытки зависшая задача закрывается терминальным failed."""
-    started_at = datetime.now(timezone.utc) - timedelta(minutes=11)
-    check_id = _insert_check(
-        engine, status="processing", attempts=queue.MAX_ATTEMPTS, started_at=started_at
-    )
-
-    with session_factory.begin() as session:
-        recovery = queue.requeue_stale(session, timedelta(minutes=10))
-
-    assert recovery.requeued == ()
-    assert recovery.failed == (check_id,)
-    row = _row(engine, check_id)
-    assert row["status"] == "failed"
-    assert row["error_code"] == queue.STALE_ERROR_CODE
-    assert row["error_message"]
-    assert row["finished_at"] is not None
-    assert row["next_attempt_at"] is None
-
-
-def test_mark_completed_writes_times_and_counts(engine, session_factory) -> None:
-    """Завершение проверки пишет времена, счётчики и пути артефактов."""
-    check_id = _queued_check(engine)
-    with session_factory.begin() as session:
-        assert queue.claim_next(session) is not None
-
-    with session_factory.begin() as session:
-        assert (
-            queue.mark_completed(
-                session,
-                check_id,
-                total_findings=7,
-                error_count=2,
-                warning_count=3,
-                advice_count=1,
-                unchecked_count=1,
-                report_path="/data/results/report.json",
-                annotated_path="/data/results/annotated.docx",
-                parse_mode="docx_only",
-                ruleset_id="5.3.0",
+    def run():
+        with factory.begin() as session:
+            result = session.execute(
+                update(UploadedCheck)
+                .where(
+                    UploadedCheck.id == check_id,
+                    UploadedCheck.status == statuses.STATUS_PROCESSING,
+                    UploadedCheck.attempts == expected_attempt,
+                )
+                .values(
+                    status=statuses.STATUS_COMPLETED,
+                    finished_at=datetime.now(timezone.utc),
+                    total_findings=3,
+                )
             )
-            is True
-        )
+            return result.rowcount
+
+    updated = run()
+    assert updated == 1
+    return SimpleNamespace(status=statuses.STATUS_COMPLETED, total_findings=3)
+
+
+def _run_worker(queue: Queue) -> None:
+    """Обрабатывает очередь до опустошения в том же процессе."""
+    worker = SimpleWorker([queue], connection=queue.connection)
+    assert worker.work(burst=True) is True
+
+
+def test_enqueue_creates_idempotent_job(checks_queue: Queue, monkeypatch) -> None:
+    """job_id=check_id и повторная постановка не создают второе задание."""
+    monkeypatch.setenv("PROCESSING_TIMEOUT", "42")
+    job = enqueue_check("check-1", queue=checks_queue)
+
+    assert job.id == "check-1"
+    assert job.func_name == "app.jobs.run_check_job"
+    assert job.timeout == 42
+    assert job.retries_left == 2
+    assert job.failure_callback.__name__ == "mark_job_failure"
+    assert len(checks_queue) == 1
+
+    again = enqueue_check("check-1", queue=checks_queue)
+    assert again.id == job.id
+    assert len(checks_queue) == 1
+    assert [item.id for item in checks_queue.jobs] == ["check-1"]
+
+
+def test_worker_runs_job_to_completed(
+    job_env, engine, checks_queue: Queue, monkeypatch
+) -> None:
+    """Воркер выполняет задание: строка processing → completed, attempts=1."""
+    check_id = _insert_check(engine)
+    enqueue_check(check_id, queue=checks_queue)
+    monkeypatch.setattr(jobs, "_run_pipeline", _completed_runner)
+
+    _run_worker(checks_queue)
 
     row = _row(engine, check_id)
-    assert row["status"] == "completed"
+    assert row["status"] == statuses.STATUS_COMPLETED
     assert row["attempts"] == 1
     assert row["started_at"] is not None
     assert row["finished_at"] is not None
-    assert row["finished_at"] >= row["started_at"]
-    assert row["stage"] is None
-    assert row["next_attempt_at"] is None
-    assert row["error_code"] is None
-    assert row["error_message"] is None
-    assert row["total_findings"] == 7
-    assert row["error_count"] == 2
-    assert row["warning_count"] == 3
-    assert row["advice_count"] == 1
-    assert row["unchecked_count"] == 1
-    assert row["report_path"] == "/data/results/report.json"
-    assert row["annotated_path"] == "/data/results/annotated.docx"
-    assert row["parse_mode"] == "docx_only"
-    assert row["ruleset_id"] == "5.3.0"
+    assert row["total_findings"] == 3
+
+    job = Job.fetch(check_id, connection=checks_queue.connection)
+    assert job.get_status() == JobStatus.FINISHED
+    assert job.return_value()["check_id"] == check_id
+    assert job.return_value()["status"] == statuses.STATUS_COMPLETED
+    assert job.return_value()["attempts"] == 1
 
 
-def test_mark_completed_rejects_lost_ownership(engine, session_factory) -> None:
-    """Токен первой попытки не может завершить задачу после повторного захвата."""
-    check_id = _queued_check(engine)
-    with session_factory.begin() as session:
-        first = queue.claim_next(session)
-    assert first is not None and first.attempts == 1
-
-    # Имитируем возврат зависшей задачи: второй захват получает attempts=2.
-    _age_started_at(engine, check_id, timedelta(minutes=11))
-    with session_factory.begin() as session:
-        assert queue.requeue_stale(session, timedelta(minutes=10)).requeued == (
-            check_id,
-        )
-    # Снимаем паузу повтора, чтобы второй захват состоялся сразу.
-    with session_factory.begin() as session:
-        check = session.get(UploadedCheck, check_id)
-        assert check is not None
-        check.next_attempt_at = datetime.now(timezone.utc)
-    with session_factory.begin() as session:
-        second = queue.claim_next(session)
-    assert second is not None and second.attempts == 2
-
-    with session_factory.begin() as session:
-        assert (
-            queue.mark_completed(
-                session,
-                check_id,
-                expected_attempt=first.attempts,
-                total_findings=999,
-            )
-            is False
-        )
-    row = _row(engine, check_id)
-    assert row["status"] == "processing"
-    assert row["attempts"] == 2
-    assert row["total_findings"] == 0
-
-    with session_factory.begin() as session:
-        assert (
-            queue.mark_completed(
-                session,
-                check_id,
-                expected_attempt=second.attempts,
-                total_findings=5,
-            )
-            is True
-        )
-    row = _row(engine, check_id)
-    assert row["status"] == "completed"
-    assert row["attempts"] == 2
-    assert row["total_findings"] == 5
-
-
-def test_mark_failed_rejects_lost_ownership(engine, session_factory) -> None:
-    """Проигравший не может перевести чужую processing-попытку в failed."""
-    check_id = _queued_check(engine)
-    with session_factory.begin() as session:
-        claimed = queue.claim_next(session)
-    assert claimed is not None
-
-    with session_factory.begin() as session:
-        assert (
-            queue.mark_failed(
-                session,
-                check_id,
-                "internal_error",
-                "старый исполнитель",
-                expected_attempt=claimed.attempts + 1,
-            )
-            is False
-        )
-    row = _row(engine, check_id)
-    assert row["status"] == "processing"
-    assert row["error_code"] is None
-    assert row["error_message"] is None
-
-
-def test_worker_processes_check_with_runner(engine, session_factory) -> None:
-    """Воркер забирает задачу, зовёт runner и переносит итог в запись проверки."""
-    check_id = _queued_check(engine)
-    seen: list[str] = []
-
-    def runner(claimed_id: str) -> dict[str, object]:
-        seen.append(claimed_id)
-        return {
-            "total_findings": 4,
-            "error_count": 1,
-            "warning_count": 2,
-            "advice_count": 1,
-            "report_path": "/data/results/report.json",
-            "annotated_path": "/data/results/annotated.docx",
-            "parse_mode": "docx_only",
-            "ruleset_id": "5.3.0",
-        }
-
-    worker = CheckWorker(session_factory, runner=runner, poll_interval=0.01)
-    assert worker.run_once() is True
-    assert seen == [check_id]
-
-    row = _row(engine, check_id)
-    assert row["status"] == "completed"
-    assert row["attempts"] == 1
-    assert row["finished_at"] is not None
-    assert row["total_findings"] == 4
-    assert row["error_count"] == 1
-    assert row["report_path"] == "/data/results/report.json"
-    assert row["ruleset_id"] == "5.3.0"
-
-    # Очередь пуста: следующий цикл ничего не берёт.
-    assert worker.run_once() is False
-
-
-def test_worker_marks_check_failed_when_runner_raises(engine, session_factory) -> None:
-    """Ошибка пайплайна закрывает задачу терминальным failed с кодом и текстом."""
-    check_id = _queued_check(engine)
-
-    class PipelineError(Exception):
-        error_code = "parse_error"
-        error_message = "Не удалось разобрать документ"
-
-    def runner(_: str) -> None:
-        with session_factory.begin() as session:
-            session.execute(
-                text("UPDATE upload_check SET stage = 'rules' WHERE id = :id"),
-                {"id": check_id},
-            )
-        raise PipelineError("внутренности пайплайна")
-
-    worker = CheckWorker(session_factory, runner=runner, poll_interval=0.01)
-    assert worker.run_once() is True
-
-    row = _row(engine, check_id)
-    assert row["status"] == "failed"
-    assert row["stage"] == "rules"
-    assert row["error_code"] == "parse_error"
-    assert row["error_message"] == "Не удалось разобрать документ"
-    assert row["finished_at"] is not None
-    assert row["next_attempt_at"] is None
-
-
-def test_worker_sanitizes_paths_in_failure_message(engine, session_factory) -> None:
-    """Текст ошибки воркера не отдаёт абсолютные пути через API."""
-    check_id = _queued_check(engine)
-
-    class PipelineError(Exception):
-        error_code = "parse_error"
-        error_message = (
-            r"Failed to open file 'C:\\secret\\thesis.pdf' and /var/tmp/other.pdf"
-        )
-
-    def runner(_: str) -> None:
-        raise PipelineError("внутренности пайплайна")
-
-    worker = CheckWorker(session_factory, runner=runner, poll_interval=0.01)
-    assert worker.run_once() is True
-
-    message = _row(engine, check_id)["error_message"]
-    assert "C:\\" not in message
-    assert "secret" not in message
-    assert "/var/tmp" not in message
-    assert "thesis.pdf" in message
-
-
-def test_worker_cleans_orphaned_temp_dirs_on_start(
-    engine, session_factory, tmp_path: Path
+def test_failed_pipeline_marks_failed_and_schedules_retry(
+    job_env, engine, checks_queue: Queue, monkeypatch
 ) -> None:
-    """Первый цикл воркера убирает старый временный каталог и не трогает свежий."""
-    storage_dir = tmp_path / "storage"
-    results = storage_dir / "results"
-    results.mkdir(parents=True)
-    old_tmp = results / ".tmp-deadbeef"
-    fresh_tmp = results / ".tmp-fresh"
-    winner = results / "check-winner"
-    for path in (old_tmp, fresh_tmp, winner):
-        path.mkdir()
-    (winner / "report.json").write_text("{}", encoding="utf-8")
+    """Исключение помечает failed с кодом и оставляет повтор RQ."""
+    check_id = _insert_check(engine)
+    enqueue_check(check_id, queue=checks_queue)
 
-    old_time = time.time() - 100
-    os.utime(old_tmp, (old_time, old_time))
-    os.utime(winner, (old_time, old_time))
+    def broken(check_id, factory, storage_dir, *, expected_attempt):
+        raise ValueError(r"не удалось открыть C:\Users\secret\thesis.docx")
 
-    worker = CheckWorker(
-        session_factory,
-        runner=lambda _: None,
-        storage_dir=storage_dir,
-        poll_interval=0.01,
-        processing_timeout=10,
+    monkeypatch.setattr(jobs, "_run_pipeline", broken)
+    _run_worker(checks_queue)
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == "internal_error"
+    assert row["error_message"] and "thesis.docx" in row["error_message"]
+    assert "C:\\Users" not in row["error_message"]
+    assert row["finished_at"] is not None
+    assert row["attempts"] == 1
+
+    job = Job.fetch(check_id, connection=checks_queue.connection)
+    assert job.retries_left == 1
+    registry = ScheduledJobRegistry(queue=checks_queue)
+    assert check_id in registry
+
+
+def test_second_attempt_reclaims_failed_check(
+    job_env, engine, monkeypatch
+) -> None:
+    """Повторный запуск после failed увеличивает attempts и завершает проверку."""
+    check_id = _insert_check(engine)
+    sql_factory = create_session_factory(engine)
+
+    def broken(check_id, factory, storage_dir, *, expected_attempt):
+        raise RuntimeError("сбой первой попытки")
+
+    monkeypatch.setattr(jobs, "_run_pipeline", broken)
+    with pytest.raises(RuntimeError):
+        jobs.run_check_job(
+            check_id, session_factory=sql_factory, storage_dir=job_env
+        )
+    first = _row(engine, check_id)
+    assert first["status"] == statuses.STATUS_FAILED
+    assert first["attempts"] == 1
+
+    monkeypatch.setattr(jobs, "_run_pipeline", _completed_runner)
+    result = jobs.run_check_job(
+        check_id, session_factory=sql_factory, storage_dir=job_env
     )
-    assert worker.run_once() is False
 
-    assert not old_tmp.exists()
-    assert fresh_tmp.exists()
-    assert (winner / "report.json").is_file()
-
-
-def test_worker_stops_without_starting_cycles(session_factory) -> None:
-    """Запрос остановки завершает цикл потоков без обработки задач."""
-    worker = CheckWorker(session_factory, runner=lambda _: None, poll_interval=0.01)
-    worker.request_stop()
-    started = time.monotonic()
-    worker.run_forever()
-    assert time.monotonic() - started < 5
+    second = _row(engine, check_id)
+    assert result["status"] == statuses.STATUS_COMPLETED
+    assert result["attempts"] == 2
+    assert second["status"] == statuses.STATUS_COMPLETED
+    assert second["attempts"] == 2
+    assert second["error_code"] is None
+    assert second["error_message"] is None
 
 
-def test_worker_requires_storage_for_default_pipeline(session_factory) -> None:
-    """Без runner и storage_dir воркер не может вызвать пайплайн по умолчанию."""
-    with pytest.raises(ValueError, match="storage_dir"):
-        CheckWorker(session_factory)
+def test_stale_processing_check_is_reclaimed(
+    job_env, engine, session_factory
+) -> None:
+    """Зависшая processing-строка (attempts < MAX) забирается новой попыткой."""
+    check_id = _insert_check(engine)
+    with session_factory.begin() as session:
+        assert jobs.start_attempt(session, check_id, timeout=600) == 1
+    _age_started_at(engine, check_id, timedelta(minutes=11))
+
+    with session_factory.begin() as session:
+        assert jobs.start_attempt(session, check_id, timeout=600) == 2
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_PROCESSING
+    assert row["attempts"] == 2
 
 
-@pytest.mark.skipif(
-    os.name != "posix", reason="SIGTERM проверяется только на POSIX-платформах"
-)
-def test_worker_exits_zero_on_sigterm(database_url: str, tmp_path: Path) -> None:
-    """Процесс ``python -m app.worker`` штатно завершается по SIGTERM."""
-    import select
-    import signal
+def test_fresh_processing_check_is_not_reclaimed(
+    job_env, engine, session_factory
+) -> None:
+    """Свежая processing-строка не отдаётся второму исполнителю."""
+    check_id = _insert_check(engine)
+    with session_factory.begin() as session:
+        assert jobs.start_attempt(session, check_id, timeout=600) == 1
+    with session_factory.begin() as session:
+        assert jobs.start_attempt(session, check_id, timeout=600) is None
+    row = _row(engine, check_id)
+    assert row["attempts"] == 1
 
-    env = os.environ.copy()
-    env.update(
-        {
-            "DATABASE_URL": database_url,
-            "UPLOAD_STORAGE_DIR": str(tmp_path / "storage"),
-            "POLL_INTERVAL": "0.1",
-            "WORKER_CONCURRENCY": "1",
-            "PYTHONUNBUFFERED": "1",
-        }
+
+def test_stale_check_with_exhausted_attempts_fails_by_timeout(
+    job_env, engine, session_factory
+) -> None:
+    """После MAX_ATTEMPTS зависшая проверка закрывается failed/timeout."""
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=statuses.MAX_ATTEMPTS,
+        started_at=datetime.now(timezone.utc) - timedelta(minutes=11),
     )
-    process = subprocess.Popen(
-        [sys.executable, "-m", "app.worker"],
-        cwd=str(BACKEND_ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+    with session_factory.begin() as session:
+        assert jobs.start_attempt(session, check_id, timeout=600) is None
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert "600" in (row["error_message"] or "")
+
+
+def test_rq_timeout_callback_marks_check_failed(job_env, engine, session_factory) -> None:
+    """Колбэк on_failure при последней попытке закрывает строку timeout."""
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=statuses.MAX_ATTEMPTS,
+        started_at=datetime.now(timezone.utc),
     )
-    assert process.stdout is not None
+    job = SimpleNamespace(id=check_id, args=[check_id])
+
+    jobs.mark_job_failure(job, None, JobTimeoutException, JobTimeoutException())
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_FAILED
+    assert row["error_code"] == statuses.STALE_ERROR_CODE
+    assert "600" in (row["error_message"] or "")
+
+
+def test_rq_timeout_callback_keeps_check_for_retry(
+    job_env, engine, session_factory
+) -> None:
+    """Промежуточный таймаут оставляет processing: RQ выполнит повтор."""
+    check_id = _insert_check(
+        engine,
+        status=statuses.STATUS_PROCESSING,
+        attempts=1,
+        started_at=datetime.now(timezone.utc),
+    )
+    job = SimpleNamespace(id=check_id, args=[check_id])
+
+    jobs.mark_job_failure(job, None, JobTimeoutException, JobTimeoutException())
+
+    row = _row(engine, check_id)
+    assert row["status"] == statuses.STATUS_PROCESSING
+    assert row["error_code"] is None
+
+
+def test_enqueue_raises_clear_error_when_redis_unavailable(monkeypatch) -> None:
+    """Недоступный Redis даёт QueueUnavailableError с русским текстом."""
+    connection = create_connection("redis://127.0.0.1:1/0", socket_connect_timeout=0.2)
     try:
-        deadline = time.monotonic() + 20
-        output = ""
-        while "worker started" not in output and time.monotonic() < deadline:
-            ready, _, _ = select.select([process.stdout], [], [], 0.5)
-            if not ready:
-                if process.poll() is not None:
-                    break
-                continue
-            line = process.stdout.readline()
-            if not line:
-                break
-            output += line
-
-        assert "worker started" in output, output
-        process.send_signal(signal.SIGTERM)
-        rest, _ = process.communicate(timeout=20)
-        output += rest
-        assert process.returncode == 0, output
-        assert "worker stopped" in output
+        with pytest.raises(QueueUnavailableError) as excinfo:
+            enqueue_check("check-1", connection=connection)
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
+        connection.close()
+    assert str(excinfo.value) == QUEUE_UNAVAILABLE_MESSAGE
+    assert "Redis" in str(excinfo.value)
+
+
+def test_run_check_job_skips_completed_check(job_env, engine) -> None:
+    """Завершённая проверка не перезапускается и не меняет счётчики."""
+    check_id = _insert_check(engine, status=statuses.STATUS_COMPLETED, attempts=1)
+    with create_session_factory(engine)() as session:
+        before = session.get(UploadedCheck, check_id)
+        assert before is not None
+        finished_before = before.finished_at
+
+    result = jobs.run_check_job(
+        check_id,
+        session_factory=create_session_factory(engine),
+        storage_dir=job_env,
+    )
+
+    row = _row(engine, check_id)
+    assert result["status"] == "skipped"
+    assert row["status"] == statuses.STATUS_COMPLETED
+    assert row["attempts"] == 1
+
+
+def test_rq_worker_cli_help() -> None:
+    """``python -m app.rq_worker --help`` работает без Redis."""
+    completed = subprocess.run(
+        [sys.executable, "-m", "app.rq_worker", "--help"],
+        cwd=BACKEND_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "checks" in completed.stdout
+    assert "REDIS_URL" in completed.stdout

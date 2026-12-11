@@ -35,7 +35,8 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from app import queue
+from app import statuses
+from app.errors import OwnershipLostError
 from app.artifact_names import document_stem, user_report_filename
 from app.models import Finding, UploadedCheck
 from parser.core.schema import ParsedDocument
@@ -60,8 +61,6 @@ __all__ = [
     "run_check",
     "sanitize_error_message",
 ]
-
-OwnershipLostError = queue.OwnershipLostError
 
 logger = logging.getLogger(__name__)
 
@@ -391,7 +390,7 @@ def _set_stage(
         statement = update(UploadedCheck).where(UploadedCheck.id == check_id)
         if expected_attempt is not None:
             statement = statement.where(
-                UploadedCheck.status == queue.STATUS_PROCESSING,
+                UploadedCheck.status == statuses.STATUS_PROCESSING,
                 UploadedCheck.attempts == expected_attempt,
             )
         result = session.execute(statement.values(stage=stage))
@@ -468,7 +467,7 @@ def _fail(
         if check is None:
             raise CheckPipelineError(f"проверка {check_id} исчезла из очереди")
         if expected_attempt is not None and (
-            check.status != queue.STATUS_PROCESSING
+            check.status != statuses.STATUS_PROCESSING
             or (check.attempts or 0) != expected_attempt
         ):
             raise _ownership_error(
@@ -635,7 +634,7 @@ def run_check(
         ``<storage_dir>/results/<check_id>/``.
     :param ruleset: явный набор правил; важнее ``upload_check.ruleset_id``.
         Без обоих используется базовый набор.
-    :param expected_attempt: fencing-токен из ``queue.claim_next``. Если задан,
+    :param expected_attempt: fencing-токен из ``app.jobs.start_attempt``. Если задан,
         стадии и терминальный статус пишутся только пока строка остаётся
         ``processing`` с этим номером попытки; иначе поднимается
         ``OwnershipLostError``, а чужие находки и артефакты не трогаются.
@@ -1025,7 +1024,7 @@ def run_check(
             if check is None:
                 raise CheckPipelineError(f"проверка {check_id} исчезла из очереди")
             if expected_attempt is not None and (
-                check.status != queue.STATUS_PROCESSING
+                check.status != statuses.STATUS_PROCESSING
                 or (check.attempts or 0) != expected_attempt
             ):
                 raise _ownership_error(
@@ -1036,7 +1035,7 @@ def run_check(
                 )
 
             # Публикация артефактов и терминальный статус выполняются под
-            # блокировкой строки: requeue_stale и повторный claim не могут
+            # блокировкой строки: повторная попытка и повторный запуск не могут
             # вклиниться между проверкой владения и переносом каталога.
             try:
                 if final_dir.exists():

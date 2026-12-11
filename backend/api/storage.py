@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
@@ -131,6 +131,32 @@ class CheckStore:
             unchecked_count=0,
             result_available=False,
         )
+
+    def mark_enqueue_failed(
+        self,
+        check_id: str,
+        error_code: str,
+        error_message: str,
+    ) -> bool:
+        """Помечает проверку ``failed``, если её не удалось поставить в очередь.
+
+        Возвращает ``True``, если строка обновлена: клиент получил 503, и в
+        базе не остаётся «висящей» проверки в статусе ``queued``/``processing``.
+        """
+        with self.session_factory.begin() as session:
+            result = session.execute(
+                update(UploadedCheck)
+                .where(UploadedCheck.id == check_id)
+                .values(
+                    status=CheckStatus.FAILED.value,
+                    finished_at=datetime.now(timezone.utc),
+                    next_attempt_at=None,
+                    error_code=error_code[:64],
+                    error_message=error_message,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            return result.rowcount > 0
 
     def get_check(self, check_id: str) -> CheckResponse | None:
         with self.session_factory() as session:
