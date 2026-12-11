@@ -44,8 +44,18 @@ from .errors import (
 
 LOGGER = logging.getLogger(__name__)
 
-#: Каталог ML в репозитории (``backend/extraction/ml_adapter.py`` -> ``<repo>/ML``).
-DEFAULT_ML_DIR = Path(__file__).resolve().parents[2] / "ML"
+#: Каталоги ML, которые проверяются по порядку, если ``EXTRACTION_ML_PATH`` не задан.
+#: Локально: ``backend/extraction/ml_adapter.py`` -> ``<repo>/ML`` (parents[2]).
+#: В образе extractor код лежит в ``/app``, поэтому ML доступен как ``/app/ML``
+#: (parents[1] от ``/app/extraction`` и явный ``/app/ML``).
+ML_DIR_CANDIDATES = (
+    Path(__file__).resolve().parents[2] / "ML",
+    Path(__file__).resolve().parents[1] / "ML",
+    Path("/app/ML"),
+)
+
+#: Историческое имя первого кандидата (локальный репозиторий).
+DEFAULT_ML_DIR = ML_DIR_CANDIDATES[0]
 
 #: Адрес Ollama по умолчанию (локальная разработка; в compose — ``http://ollama:11434``).
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
@@ -86,9 +96,20 @@ def extraction_model() -> str:
 
 
 def ml_dir() -> Path:
-    """Каталог ML: ``EXTRACTION_ML_PATH`` или ``<repo>/ML`` рядом с backend."""
+    """Каталог ML: ``EXTRACTION_ML_PATH`` или первый существующий кандидат.
+
+    Порядок кандидатов покрывает и локальное дерево (``<repo>/ML``), и образ
+    extractor в compose (``/app/ML``), где ``backend`` скопирован в ``/app``.
+    Если ни один каталог не найден, возвращается первый — вызывающий получит
+    понятную ошибку ``extraction_unavailable``.
+    """
     raw = os.environ.get("EXTRACTION_ML_PATH", "").strip()
-    return Path(raw).expanduser().resolve() if raw else DEFAULT_ML_DIR
+    if raw:
+        return Path(raw).expanduser().resolve()
+    for candidate in ML_DIR_CANDIDATES:
+        if candidate.is_dir():
+            return candidate
+    return DEFAULT_ML_DIR
 
 
 def import_ml(module_name: str):
