@@ -230,3 +230,88 @@ def test_dot_leader_requirement_is_checked(docx_builder: DocxPackageBuilder) -> 
     assert without_dots.violations[0].found == {"dot_leader": False}
     assert with_dots.summary.violations_total == 0
 
+
+# ---------------------------------------------------------------------
+# Приложения в оглавлении: калибровка УрГПУ 20.12.2026
+# ---------------------------------------------------------------------
+
+_APPENDIX_HEADING = (
+    "ПРИЛОЖЕНИЕ А\n(обязательное)\n\nТехнические требования к системе"
+)
+
+APPENDIX_REQUIRED = {
+    "required_entries": [
+        {"label": "основной раздел", "role": "main_chapter"},
+        {"label": "приложения", "role": "appendix", "require_number": False},
+    ]
+}
+
+
+def test_appendix_entry_letter_is_not_a_required_section_number(
+    docx_builder: DocxPackageBuilder,
+) -> None:
+    """Буква приложения в оглавлении («ПРИЛОЖЕНИЕ А») — не номер раздела.
+
+    Регрессия ложного нарушения: require_number=False для приложения
+    срабатывало на извлечённую букву «А» и давало violations у всех
+    приложений в оглавлении работы УрГПУ (18 записей).
+    """
+    body = (
+        TOC_TITLE
+        + _toc_entry("1 Основной раздел", page="5")
+        + _toc_entry("ПРИЛОЖЕНИЕ А", page="10")
+        + _heading("1 Основной раздел")
+        + TEXT
+        + _heading(_APPENDIX_HEADING)
+        + TEXT
+    )
+
+    report = _check(docx_builder, body, params=APPENDIX_REQUIRED)
+
+    assert report.summary.violations_total == 0
+
+
+def test_appendix_continuation_heading_is_not_required_in_toc(
+    docx_builder: DocxPackageBuilder,
+) -> None:
+    """«Продолжение ПРИЛОЖЕНИЯ Б» — служебная строка, а не раздел для оглавления.
+
+    Регрессия ложных нарушений полноты: 19 строк «Продолжение ПРИЛОЖЕНИЯ …»
+    в работе УрГПУ считались пропущенными в оглавлении разделами.
+    """
+    body = (
+        TOC_TITLE
+        + _toc_entry("1 Основной раздел", page="5")
+        + _toc_entry("ПРИЛОЖЕНИЕ Б", page="10")
+        + _heading("1 Основной раздел")
+        + TEXT
+        + _heading("ПРИЛОЖЕНИЕ Б\n(обязательное)\n\nМатрица ответственности")
+        + TEXT
+        + _heading("Продолжение ПРИЛОЖЕНИЯ Б")
+        + TEXT
+    )
+
+    report = _check(docx_builder, body, params=APPENDIX_REQUIRED)
+
+    assert report.summary.violations_total == 0
+
+
+def test_real_appendix_heading_missing_from_toc_is_still_reported(
+    docx_builder: DocxPackageBuilder,
+) -> None:
+    """Настоящее приложение без записи в оглавлении по-прежнему нарушение."""
+    body = (
+        TOC_TITLE
+        + _toc_entry("1 Основной раздел", page="5")
+        + _heading("1 Основной раздел")
+        + TEXT
+        + _heading("ПРИЛОЖЕНИЕ В\n(справочное)\n\nДополнительные материалы")
+        + TEXT
+    )
+
+    report = _check(docx_builder, body, params=APPENDIX_REQUIRED)
+
+    assert report.summary.violations_total == 1
+    violation = report.violations[0]
+    assert violation.violation_id.startswith("toc:toc:missing:")
+    assert "ПРИЛОЖЕНИЕ В" in (violation.location.snippet or "")

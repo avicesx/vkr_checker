@@ -159,6 +159,53 @@ ERROR_SPECS: dict[str, ErrorSpec] = {
         next_step="Сообщите администратору код ошибки ruleset_error.",
         retryable=True,
     ),
+    "ruleset_not_selected": ErrorSpec(
+        code="ruleset_not_selected",
+        message=(
+            "Для проверки не выбран набор правил. Выберите методичку с "
+            "подтверждённым набором правил или явно включите базовые правила."
+        ),
+        next_step=(
+            "Загрузите проверку с подтверждённой методичкой или явно выберите "
+            "режим базовых правил."
+        ),
+    ),
+    "ruleset_not_ready": ErrorSpec(
+        code="ruleset_not_ready",
+        message=(
+            "Для выбранной методички пока нет подтверждённого набора правил. "
+            "Дождитесь проверки извлечённых правил или явно выберите базовые правила."
+        ),
+        next_step=(
+            "Проверьте статус набора правил у администратора или повторите "
+            "загрузку с явно выбранными базовыми правилами."
+        ),
+    ),
+    "ruleset_not_found": ErrorSpec(
+        code="ruleset_not_found",
+        message="Выбранный набор правил не найден в реестре.",
+        next_step="Выберите доступный набор правил или загрузите проверку снова.",
+    ),
+    "ruleset_unknown": ErrorSpec(
+        code="ruleset_unknown",
+        message="Указанный набор правил неизвестен.",
+        next_step="Проверьте имя профиля или идентификатор набора правил.",
+    ),
+    "ruleset_invalid_selection": ErrorSpec(
+        code="ruleset_invalid_selection",
+        message="Некорректно указан режим или идентификатор набора правил.",
+        next_step="Передайте один понятный селектор: base, профиль, db-<id> или auto.",
+    ),
+    "ruleset_compilation_failed": ErrorSpec(
+        code="ruleset_compilation_failed",
+        message="Сохранённый набор правил не удалось подготовить к проверке.",
+        next_step="Сообщите администратору код ошибки ruleset_compilation_failed.",
+    ),
+    "guideline_not_found": ErrorSpec(
+        code="guideline_not_found",
+        message="Методичка не найдена в реестре.",
+        next_step="Загрузите методичку заново или обратитесь к администратору.",
+    ),
     "guideline_not_recognized": ErrorSpec(
         code="guideline_not_recognized",
         message=(
@@ -314,7 +361,7 @@ def is_encrypted_document(path: str | Path) -> bool:
 
     Незашифрованный ``.docx`` — это ZIP-архив, а зашифрованный Word хранит
     внутри OLE-контейнера поток ``EncryptedPackage``. Чтение ограничено
-    размером файла (загрузка и так ограничена 20 МиБ).
+    размером файла (загрузка и так ограничена 100 МиБ).
     """
     try:
         with open(path, "rb") as handle:

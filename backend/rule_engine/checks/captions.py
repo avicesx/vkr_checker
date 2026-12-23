@@ -605,6 +605,7 @@ def _check_caption_format_rule(
     assessed_entities = 0
     skipped_uppercase = 0
     skipped_sentence_case = 0
+    skipped_alignment = 0
     for entity in entities:
         block = blocks.get(entity.caption_block_id)
         expected_values: Dict[str, Any] = {}
@@ -718,6 +719,25 @@ def _check_caption_format_rule(
                         else "Каждое Слово С Заглавной"
                     )
 
+        if expected.alignment is not None:
+            actual_alignment = (
+                block.effective_props.alignment if block is not None else None
+            )
+            if actual_alignment is None:
+                skipped_alignment += 1
+            else:
+                measurable = True
+                if actual_alignment != expected.alignment:
+                    expected_values["alignment"] = expected.alignment
+                    found_values["alignment"] = actual_alignment
+                    expected_parts.append(
+                        f"выравнивание {ALIGNMENT_LABELS[expected.alignment]}"
+                    )
+                    found_parts.append(
+                        "выравнивание "
+                        f"{ALIGNMENT_LABELS.get(actual_alignment, 'не задано')}"
+                    )
+
         if expected.forbid_hyphenation or expected.forbid_break_after_prefix or expected.forbid_number_sign:
             caption_text = (
                 block.text_visible
@@ -774,6 +794,7 @@ def _check_caption_format_rule(
         "entities_assessed": assessed_entities,
         "skipped_uppercase": skipped_uppercase,
         "skipped_sentence_case": skipped_sentence_case,
+        "skipped_alignment": skipped_alignment,
         "mismatches_total": len(violations),
     }
     if assessed_entities == 0:

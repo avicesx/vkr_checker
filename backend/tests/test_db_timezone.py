@@ -73,6 +73,7 @@ def test_post_and_get_timestamps_match_in_utc(tmp_path: Path) -> None:
     files = {
         "thesis": ("thesis.docx", _docx_bytes(), "application/octet-stream"),
         "guidelines": ("guide.docx", _docx_bytes(), "application/octet-stream"),
+        "ruleset_id": (None, "base"),
     }
     app = create_app(
         tmp_path / "store",

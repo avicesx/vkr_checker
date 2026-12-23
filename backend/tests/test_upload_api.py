@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -11,7 +12,12 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from api.main import MAX_FILE_SIZE_BYTES, create_app
+from api.main import (
+    MAX_FILE_SIZE_BYTES,
+    MAX_FILE_SIZE_MIB,
+    _read_limited,
+    create_app,
+)
 from app import jobs
 from app.database import create_database_engine, create_session_factory
 from app.errors import error_message
@@ -70,18 +76,28 @@ def _client(tmp_path: Path) -> TestClient:
             tmp_path / "store",
             database_url=_database_url(),
             admin_token="test-admin-token",
+            # Тесты загрузки не зависят от запущенного Redis: постановка в
+            # очередь подменяется заглушкой, а запись проверки всё равно
+            # сохраняется в PostgreSQL для последующего чтения.
+            enqueuer=lambda check_id: None,
         )
     )
 
 
 def _upload_files(guidelines_name: str = "guide.docx") -> dict[str, tuple]:
-    """возвращает multipart-данные ВКР и методички"""
+    """Возвращает multipart-данные ВКР и методички.
+
+    Старые тесты загрузки используют синтетические (невалидные для парсера)
+    файлы, поэтому явно запрашивают режим базовых правил. Автоподбор по
+    методичке проверяется отдельными тестами в test_check_rulesets.py.
+    """
     guidelines = (
         b"%PDF-1.7\nexample" if guidelines_name.endswith(".pdf") else _docx_bytes()
     )
     return {
         "thesis": ("thesis.docx", _docx_bytes(), "application/octet-stream"),
         "guidelines": (guidelines_name, guidelines, "application/octet-stream"),
+        "ruleset_id": (None, "base"),
     }
 
 
@@ -391,12 +407,67 @@ def test_upload_rejects_invalid_pdf_content(tmp_path: Path) -> None:
     assert "не является корректным документом PDF" in response.json()["detail"]
 
 
-def test_upload_rejects_file_over_size_limit(tmp_path: Path) -> None:
+class _SizedContent:
+    """Содержимое upload без выделения гигабайтов: длину сообщает только len()."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def __len__(self) -> int:
+        return self.size
+
+
+class _SizedUpload:
+    """Минимальный UploadFile-дублёр для проверки границы лимита в памяти."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.requested: int | None = None
+
+    async def read(self, size: int = -1) -> _SizedContent:
+        self.requested = size
+        return _SizedContent(self.size)
+
+
+def test_upload_limit_is_one_hundred_mebibytes() -> None:
+    assert MAX_FILE_SIZE_MIB == 100
+    assert MAX_FILE_SIZE_BYTES == 100 * 1024 * 1024
+
+
+def test_read_limited_accepts_exactly_100_mib_without_allocating_it() -> None:
+    upload = _SizedUpload(MAX_FILE_SIZE_BYTES)
+
+    content = asyncio.run(_read_limited(upload, "thesis"))  # type: ignore[arg-type]
+
+    assert len(content) == 100 * 1024 * 1024
+    assert upload.requested == MAX_FILE_SIZE_BYTES + 1
+
+
+def test_read_limited_rejects_one_byte_over_100_mib() -> None:
+    from fastapi import HTTPException
+
+    upload = _SizedUpload(MAX_FILE_SIZE_BYTES + 1)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(_read_limited(upload, "thesis"))  # type: ignore[arg-type]
+
+    assert exc_info.value.status_code == 413
+    assert exc_info.value.detail == (
+        "Размер файла thesis превышает ограничение 100 МиБ"
+    )
+
+
+def test_upload_rejects_file_over_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """отклоняет ВКР, превышающую установленный предел размера"""
+    # Проверяем HTTP-ответ 413 на маленьком пределе, не передавая 100 МиБ
+    # через multipart и не держа их в памяти теста.
+    monkeypatch.setattr("api.main.MAX_FILE_SIZE_BYTES", 4096)
     files = _upload_files()
     files["thesis"] = (
         "thesis.docx",
-        b"x" * (MAX_FILE_SIZE_BYTES + 1),
+        b"x" * 4097,
         "application/octet-stream",
     )
 
@@ -404,15 +475,18 @@ def test_upload_rejects_file_over_size_limit(tmp_path: Path) -> None:
         response = client.post("/api/v1/checks", files=files)
 
     assert response.status_code == 413
-    assert "20 МиБ" in response.json()["detail"]
+    assert "100 МиБ" in response.json()["detail"]
 
 
-def test_upload_rejects_over_size_guidelines(tmp_path: Path) -> None:
+def test_upload_rejects_over_size_guidelines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """отклоняет методичку, превышающую установленный предел размера"""
+    monkeypatch.setattr("api.main.MAX_FILE_SIZE_BYTES", 4096)
     files = _upload_files("guide.pdf")
     files["guidelines"] = (
         "guide.pdf",
-        b"x" * (MAX_FILE_SIZE_BYTES + 1),
+        b"x" * 4097,
         "application/pdf",
     )
 
@@ -421,7 +495,7 @@ def test_upload_rejects_over_size_guidelines(tmp_path: Path) -> None:
 
     assert response.status_code == 413
     assert "guidelines" in response.json()["detail"]
-    assert "20 МиБ" in response.json()["detail"]
+    assert "100 МиБ" in response.json()["detail"]
 
 
 @pytest.mark.parametrize(
@@ -486,6 +560,7 @@ def test_files_and_status_survive_store_recreation(tmp_path: Path) -> None:
             storage_dir,
             database_url=database_url,
             admin_token="test-admin-token",
+            enqueuer=lambda check_id: None,
         )
     ) as client:
         created = client.post(
@@ -498,6 +573,7 @@ def test_files_and_status_survive_store_recreation(tmp_path: Path) -> None:
             storage_dir,
             database_url=database_url,
             admin_token="test-admin-token",
+            enqueuer=lambda check_id: None,
         )
     ) as client:
         response = client.get(f"/api/v1/checks/{created['id']}")
@@ -528,10 +604,12 @@ def test_repeated_uploads_get_distinct_ids_and_keep_previous_files(
     first_files = {
         "thesis": ("thesis.docx", _docx_bytes("first"), "application/octet-stream"),
         "guidelines": ("guide.pdf", b"%PDF-1.7\nfirst", "application/pdf"),
+        "ruleset_id": (None, "base"),
     }
     second_files = {
         "thesis": ("thesis.docx", _docx_bytes("second"), "application/octet-stream"),
         "guidelines": ("guide.docx", _docx_bytes("second"), "application/octet-stream"),
+        "ruleset_id": (None, "base"),
     }
 
     with _client(tmp_path) as client:
@@ -576,9 +654,12 @@ def test_corrupted_docx_fails_with_human_message(tmp_path: Path) -> None:
         created = client.post("/api/v1/checks", files=_upload_files()).json()
         check_id = created["id"]
         store = client.app.state.check_store
-        with store.session_factory() as session:
+        with store.session_factory.begin() as session:
             check = session.get(UploadedCheck, check_id)
             assert check is not None and check.thesis_path
+            # Явно выбранный базовый набор: тест проверяет классификацию
+            # повреждённого DOCX, а не выбор набора правил по методичке.
+            check.ruleset_id = "base"
             stored = Path(check.thesis_path)
         # Файл прошёл валидацию при загрузке, но оказался испорчен на диске.
         stored.write_bytes(b"this is definitely not a docx package")
@@ -656,7 +737,13 @@ def test_api_can_save_and_read_checks_in_postgresql(tmp_path: Path) -> None:
     """проверяет сохранение и чтение проверки в PostgreSQL"""
     database_url = _database_url()
 
-    with TestClient(create_app(tmp_path / "postgres", database_url)) as client:
+    with TestClient(
+        create_app(
+            tmp_path / "postgres",
+            database_url,
+            enqueuer=lambda check_id: None,
+        )
+    ) as client:
         created = client.post(
             "/api/v1/checks",
             files=_upload_files(),

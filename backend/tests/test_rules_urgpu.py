@@ -1468,3 +1468,111 @@ def test_caption_numbering_scheme_any_of_requires_schemes() -> None:
     """Режим any_of без списка допустимых схем отклоняется схемой."""
     with pytest.raises(ValidationError, match="schemes"):
         CaptionNumberingExpectation(scheme="any_of")
+
+
+# ---------------------------------------------------------------------
+# Калибровка УрГПУ 20.12.2026: допуск ширины таблиц и приложения
+# ---------------------------------------------------------------------
+
+
+def test_urgpu_profile_table_width_tolerance_is_calibrated() -> None:
+    """Допуск ширины таблиц 4 мм — только в профиле УрГПУ, база строгая (1 мм).
+
+    Все три размеченные работы УрГПУ получили «+» по рамкам и ширине таблиц
+    (#162): отклонения 1,22–3,51 мм эксперт нарушением не считал. Профиль
+    поднимает допуск до 4 мм, чтобы 165,1 мм при поле 166,3 мм не давали
+    ложное «не вписана в полосу набора»; база и остальные вузы не меняются.
+    """
+    from rule_engine import load_default_ruleset, load_profile_ruleset
+
+    base_rule = load_default_ruleset().get_rule("table_layout_borders")
+    urgpu_rule = load_profile_ruleset("urgpu").get_rule("table_layout_borders")
+
+    assert base_rule is not None
+    assert urgpu_rule is not None
+    assert base_rule.params.width_tolerance_mm == 1.0
+    assert urgpu_rule.params.width_tolerance_mm == 4.0
+    assert urgpu_rule.params.require_full_text_width is True
+    assert urgpu_rule.params.require_all_sides_borders is True
+
+
+def _layout_report(width_mm: float):
+    """Прогон синтетической таблицы через профиль УрГПУ целиком."""
+    from rule_engine import load_profile_ruleset
+
+    document = _doc(
+        blocks=[_table("tbl1", total_width_mm=width_mm)],
+        sections=[
+            SectionProperties(
+                section_idx=0,
+                margins=PageMarginsMm(),
+                text_area_width_mm=166.3,
+            )
+        ],
+    )
+    return RuleEngine(load_profile_ruleset("urgpu")).check(document)
+
+
+def test_urgpu_table_with_small_width_deviation_passes() -> None:
+    """Ширина 162,8–165,1 мм при поле 166,3 мм (Δ до 3,51 мм) — не нарушение."""
+    for width in (165.08, 162.79, 164.0):
+        report = _layout_report(width)
+        found = [v.violation_id for v in report.violations if v.rule_id == "table_layout_borders"]
+        assert found == [], f"ширина {width} мм не должна давать нарушение"
+
+
+def test_urgpu_table_with_large_width_deviation_is_still_reported() -> None:
+    """Негативный контроль: таблица уже поля на 6,3 мм по-прежнему нарушение."""
+    report = _layout_report(160.0)
+    found = [v.violation_id for v in report.violations if v.rule_id == "table_layout_borders"]
+    assert found == ["table_layout_borders:tbl1:width"]
+
+
+def test_urgpu_heading_numbering_skips_appendix_subheadings() -> None:
+    """Подзаголовки внутри приложения не нумеруются (калибровка #143).
+
+    Регрессия шести ложных «номер не найден» у работы УрГПУ: узлы
+    «Матрица ответственности», «Задачи потенциальным пользователям…» и
+    другие подзаголовки приложений имеют роль appendix. Профиль УрГПУ
+    исключает приложения из нумерации, но настоящие подразделы основной
+    части без номера по-прежнему ловятся.
+    """
+    from rule_engine import load_profile_ruleset
+
+    document = _doc(
+        blocks=[
+            _heading("h1", "1 Раздел", level=1, role="main_chapter"),
+            _heading("h2", "Без номера", level=2, role="sub_section"),
+            _heading("ha", "Матрица ответственности", level=2, role="appendix"),
+        ],
+        tree=[
+            _node(
+                "n1",
+                "Раздел",
+                role="main_chapter",
+                level=1,
+                heading_block_id="h1",
+                children=[
+                    _node(
+                        "n2",
+                        "Без номера",
+                        role="sub_section",
+                        level=2,
+                        heading_block_id="h2",
+                    ),
+                    _node(
+                        "na",
+                        "Матрица ответственности",
+                        role="appendix",
+                        level=2,
+                        heading_block_id="ha",
+                    ),
+                ],
+            )
+        ],
+    )
+
+    report = RuleEngine(load_profile_ruleset("urgpu")).check(document)
+
+    numbered = [v for v in report.violations if v.rule_id == "heading_numbering"]
+    assert [v.location.block_id for v in numbered] == ["h2"]

@@ -919,7 +919,7 @@
             }
           },
           "413": {
-            "description": "Размер файла превышает 20 МиБ",
+            "description": "Размер файла превышает 100 МиБ",
             "content": {
               "application/json": {
                 "schema": {
@@ -938,8 +938,8 @@
               }
             }
           },
-          "503": {
-            "description": "Хранилище или очередь Redis недоступны",
+          "422": {
+            "description": "Нет подтверждённого набора правил для методички или некорректный селектор; молчаливого перехода на base нет",
             "content": {
               "application/json": {
                 "schema": {
@@ -948,12 +948,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "503": {
+            "description": "Хранилище или очередь Redis недоступны",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1001,7 +1001,7 @@
             }
           },
           "413": {
-            "description": "Размер файла превышает 20 МиБ",
+            "description": "Размер файла превышает 100 МиБ",
             "content": {
               "application/json": {
                 "schema": {
@@ -1385,6 +1385,81 @@
         }
       }
     },
+    "/api/v1/checks/{check_id}/report.pdf": {
+      "get": {
+        "tags": [
+          "Проверки"
+        ],
+        "summary": "Скачать пользовательский PDF-отчёт",
+        "description": "отдаёт пользовательский отчёт <stem>_report.pdf",
+        "operationId": "download_report_pdf_api_v1_checks__check_id__report_pdf_get",
+        "parameters": [
+          {
+            "name": "check_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Check Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PDF-отчёт с проверенными требованиями и замечаниями",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Проверка не найдена",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Результат проверки ещё не готов",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Хранилище базы данных не настроено",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/checks/{check_id}/annotated": {
       "get": {
         "tags": [
@@ -1551,14 +1626,14 @@
             "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Thesis",
-            "description": "ВКР в формате DOCX, DOC, ODT или PDF; не более 20 МиБ"
+            "description": "ВКР в формате DOCX, DOC, ODT или PDF; не более 100 МиБ"
           },
           "guidelines": {
             "type": "string",
             "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Guidelines",
-            "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
+            "description": "Методичка в формате DOCX или PDF; не более 100 МиБ"
           },
           "thesis_pdf": {
             "anyOf": [
@@ -1573,6 +1648,30 @@
             ],
             "title": "Thesis Pdf",
             "description": "PDF-версия ВКР для режима docx_pdf; необязательна и передаётся только вместе с DOCX, DOC или ODT"
+          },
+          "ruleset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ruleset Id",
+            "description": "Явный выбор набора правил: base — только явно базовые правила, db-<id> — подтверждённый набор из реестра, имя профиля или auto. Пустое значение подбирает набор по методичке и не откатывается на base."
+          },
+          "ruleset_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ruleset Mode",
+            "description": "Режим выбора: base (явные базовые правила), auto (подбор по методичке), profile. Можно не указывать."
           }
         },
         "type": "object",
@@ -1589,7 +1688,7 @@
             "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Guidelines",
-            "description": "Методичка в формате DOCX или PDF; не более 20 МиБ"
+            "description": "Методичка в формате DOCX или PDF; не более 100 МиБ"
           },
           "model": {
             "anyOf": [
@@ -1786,6 +1885,18 @@
             "description": "Можно ли повторить операцию: True для временных ошибок (таймаут, недоступность очереди или сервиса), False для ошибок в документе. Для незавершённых проверок — False.",
             "default": false
           },
+          "ruleset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ruleset Id",
+            "description": "Канонический идентификатор выбранного набора правил: db-<id> для подтверждённой методички, base — только при явном выборе, либо идентификатор профиля."
+          },
           "queued_at": {
             "anyOf": [
               {
@@ -1845,6 +1956,7 @@
             "queued_at": "2026-11-06T07:00:00Z",
             "result_available": false,
             "retryable": false,
+            "ruleset_id": "db-1",
             "status": "queued",
             "status_label": "в очереди",
             "total_findings": 0,
@@ -1870,6 +1982,42 @@
             "type": "string",
             "title": "Detail",
             "description": "Текстовое описание ошибки"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code",
+            "description": "Машиночитаемый код ошибки выбора набора правил: ruleset_not_ready, ruleset_not_found, ruleset_unknown, ruleset_invalid_selection и др."
+          },
+          "error_next_step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Next Step",
+            "description": "Что пользователю сделать дальше"
+          },
+          "retryable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retryable",
+            "description": "Можно ли повторить запрос без изменения входных данных"
           }
         },
         "type": "object",

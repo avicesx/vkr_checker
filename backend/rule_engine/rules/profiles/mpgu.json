@@ -117,8 +117,8 @@
       "rule_id": "caption_format_tables",
       "code": "caption_format",
       "strictness": "error",
-      "message": "Тематический заголовок таблицы начинается с прописной буквы и не заканчивается точкой",
-      "quote": "Методические указания МПГУ и разметка тимлида, #52: заголовок таблицы с прописной буквы, без точки",
+      "message": "Тематический заголовок таблицы выравнивается по центру, начинается с прописной буквы и не заканчивается точкой",
+      "quote": "Методические указания МПГУ и разметка тимлида, #52: тематический заголовок таблицы по центру, с прописной, без точки",
       "target": {
         "scope": "captions"
       },
@@ -126,7 +126,8 @@
         "entity_type": "table",
         "separator": "dash",
         "require_trailing_dot": false,
-        "capitalize_first_letter": true
+        "capitalize_first_letter": true,
+        "alignment": "center"
       }
     },
     {
@@ -170,6 +171,36 @@
           "sub_section"
         ],
         "number_style": "chapter"
+      }
+    },
+    {
+      "rule_id": "heading_alignment",
+      "code": "heading_format",
+      "strictness": "warning",
+      "message": "Заголовки глав и подразделов выравниваются по левому краю (с абзацным отступом), введение и заключение — по центру",
+      "quote": "Методические указания МПГУ и разметка тимлида, #28: заголовки разделов слева с отступом; ВВЕДЕНИЕ, ЗАКЛЮЧЕНИЕ и т.п. — по центру",
+      "target": {
+        "scope": "headings",
+        "exclude_roles": [
+          "title_page",
+          "task_sheet",
+          "appendix"
+        ]
+      },
+      "params": {
+        "alignment": "center",
+        "alignment_by_role": {
+          "main_chapter": [
+            "left",
+            "both",
+            "center"
+          ],
+          "sub_section": [
+            "left",
+            "both",
+            "center"
+          ]
+        }
       }
     }
   ]

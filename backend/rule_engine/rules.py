@@ -611,6 +611,17 @@ class HeadingFormatExpectation(BaseModel):
             "например, {1: ['center'], 2: ['both']}. Имеет приоритет над alignment"
         ),
     )
+    alignment_by_role: Optional[Dict[HeadingRole, List[Literal[
+        "left", "center", "right", "both", "distribute"
+    ]]]] = Field(
+        default=None,
+        description=(
+            "Допустимое выравнивание по семантическим ролям заголовка "
+            "(record.node.semantic_role): например, {'main_chapter': ['left', 'both']}. "
+            "Имеет приоритет над alignment_by_level и alignment; роли, не указанные "
+            "в словаре, проверяются по alignment_by_level/alignment"
+        ),
+    )
     font: Optional[FontExpectation] = Field(
         default=None,
         description=(
@@ -656,6 +667,7 @@ class HeadingFormatExpectation(BaseModel):
             and self.case == "any"
             and self.alignment is None
             and self.alignment_by_level is None
+            and self.alignment_by_role is None
             and self.font is None
             and self.underline == "any"
             and self.space_after_lines is None
@@ -1882,6 +1894,13 @@ class CaptionFormatExpectation(BaseModel):
             "букв в остальных словах (None — не проверять)"
         ),
     )
+    alignment: Optional[Literal["left", "center", "right", "both", "distribute"]] = Field(
+        default=None,
+        description=(
+            "Ожидаемое выравнивание абзаца подписи "
+            "(effective_props.alignment абзаца подписи; None — не проверять)"
+        ),
+    )
 
     @field_validator("prefix_words")
     @classmethod
@@ -1920,11 +1939,12 @@ class CaptionFormatExpectation(BaseModel):
             and not self.forbid_break_after_prefix
             and not self.forbid_number_sign
             and self.sentence_case is None
+            and self.alignment is None
         ):
             raise ValueError(
                 "CaptionFormatExpectation пусто: задайте separator, require_trailing_dot, "
                 "prefix_words, uppercase, capitalize_first_letter, forbid_hyphenation, "
-                "forbid_break_after_prefix, forbid_number_sign или sentence_case"
+                "forbid_break_after_prefix, forbid_number_sign, sentence_case или alignment"
             )
         return self
 

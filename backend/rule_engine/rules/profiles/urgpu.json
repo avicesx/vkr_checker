@@ -77,7 +77,12 @@
       "message": "Разделы нумеруются арабскими цифрами без точки после последней цифры",
       "quote": "Нумерация разделов, подразделов, пунктов и т.д.: арабские цифры, без точки после последней цифры. Образец: 1.2",
       "target": {
-        "scope": "headings"
+        "scope": "headings",
+        "exclude_roles": [
+          "title_page",
+          "task_sheet",
+          "appendix"
+        ]
       },
       "params": {
         "check_sequence": true,
@@ -651,6 +656,21 @@
         "entity_types": [
           "figure"
         ]
+      }
+    },
+    {
+      "rule_id": "table_layout_borders",
+      "code": "table_layout",
+      "strictness": "error",
+      "message": "Таблица ограничена линиями со всех сторон и вписана в полосу набора",
+      "quote": "Таблицу со всех сторон ограничить линиями, точно соответствовать размерам полей; калибровка 20.12.2026 (#162, отметки «+» у всех работ): допуск ширины 4 мм, наблюдаемые отклонения до 3,51 мм",
+      "target": {
+        "scope": "table_cells"
+      },
+      "params": {
+        "require_all_sides_borders": true,
+        "require_full_text_width": true,
+        "width_tolerance_mm": 4.0
       }
     }
   ],

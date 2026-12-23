@@ -46,6 +46,10 @@ from extraction.errors import (
     ExtractionTimeoutError,
 )
 from extraction.ml_adapter import extraction_model, ollama_base_url
+from services.guideline_registry import (
+    RulesetRegistryError,
+    register_extracted_ruleset,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -151,6 +155,55 @@ def _relative_result_path(store: ExtractionStore, result_path: Path) -> str:
         return result_path.resolve().relative_to(store.storage_dir.resolve()).as_posix()
     except (OSError, ValueError):  # pragma: no cover - защита от нестандартных путей
         return str(result_path)
+
+
+class _CompletionSuperseded(Exception):
+    """Попытка потеряла владение заданием до записи результата."""
+
+
+def _complete_with_registration(
+    factory: Any,
+    extraction_id: str,
+    *,
+    attempts: int,
+    result: dict[str, Any],
+    guideline_text: str,
+    guideline_title: str,
+    guideline_file_path: str,
+    **job_values: Any,
+) -> bool:
+    """Атомарно сохраняет рулсет в БД и закрывает ``extraction_job``.
+
+    Регистрация в ``guideline/ruleset/rule`` и перевод задания в ``completed``
+    выполняются в одной транзакции. Если попытка устарела, транзакция
+    откатывается целиком, и осиротевший рулсет не остаётся в реестре.
+    """
+    statement = (
+        update(ExtractionJob)
+        .where(
+            ExtractionJob.id == extraction_id,
+            func.coalesce(ExtractionJob.attempts, 0) == attempts,
+        )
+        .values(**job_values)
+        .execution_options(synchronize_session=False)
+    )
+    try:
+        with factory.begin() as session:
+            register_extracted_ruleset(
+                session,
+                result,
+                guideline_text=guideline_text,
+                guideline_title=guideline_title,
+                guideline_source="extraction",
+                guideline_file_path=guideline_file_path,
+                status="review",
+                origin="llm",
+            )
+            if session.execute(statement).rowcount <= 0:
+                raise _CompletionSuperseded
+    except _CompletionSuperseded:
+        return False
+    return True
 
 
 def _fail(
@@ -397,19 +450,47 @@ def run_extraction_job(extraction_id: str) -> str:
         )
 
         duration = time.monotonic() - started_at
-        completed = _update_job(
-            factory,
-            extraction_id,
-            expected_attempts=attempts,
-            status=statuses.STATUS_COMPLETED,
-            stage=None,
-            finished_at=_now(),
-            ruleset_id=runner.ruleset_id(ruleset),
-            rules_count=total_rules,
-            result_path=_relative_result_path(store, result_path),
-            error_code=None,
-            error_message=None,
-        )
+        try:
+            completed = _complete_with_registration(
+                factory,
+                extraction_id,
+                attempts=attempts,
+                result={"extraction": extraction_meta, "ruleset": ruleset},
+                guideline_text=text,
+                guideline_title=job.filename,
+                guideline_file_path=str(source_path),
+                status=statuses.STATUS_COMPLETED,
+                stage=None,
+                finished_at=_now(),
+                ruleset_id=runner.ruleset_id(ruleset),
+                rules_count=total_rules,
+                result_path=_relative_result_path(store, result_path),
+                error_code=None,
+                error_message=None,
+            )
+        except RulesetRegistryError as exc:
+            result_path.unlink(missing_ok=True)
+            LOGGER.error(
+                "Извлечение %s: не удалось сохранить рулсет (%s): %s",
+                extraction_id,
+                exc.code,
+                exc,
+                extra=structured_extra(
+                    extraction_id=extraction_id,
+                    stage=stage,
+                    status=statuses.STATUS_FAILED,
+                    error_code="ruleset_error",
+                ),
+            )
+            _fail(
+                factory,
+                extraction_id,
+                attempt=attempts,
+                error_code="ruleset_error",
+                error_message_text=error_message("ruleset_error"),
+                stage=stage,
+            )
+            return ""
         if not completed:
             LOGGER.warning(
                 "Извлечение %s: результат попытки %s устарел и не записан",

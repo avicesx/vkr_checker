@@ -87,7 +87,8 @@ def database_url() -> str:
         with admin_engine.connect() as connection:
             connection.exec_driver_sql(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                f"WHERE datname = '{name}' AND pid <> pg_backend_pid()"
+                f"WHERE datname = '{name}' AND pid <> pg_backend_pid() "
+                "AND backend_type = 'client backend'"
             )
             connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}"')
         admin_engine.dispose()

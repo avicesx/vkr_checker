@@ -78,7 +78,8 @@ def e2e_database_url() -> str:
             connection.execute(
                 text(
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :name AND pid <> pg_backend_pid()"
+                    "WHERE datname = :name AND pid <> pg_backend_pid() "
+                    "AND backend_type = 'client backend'"
                 ),
                 {"name": name},
             )
@@ -173,6 +174,7 @@ def _upload(
                     guidelines_file,
                     _media_type(guidelines),
                 ),
+                "ruleset_id": (None, "base"),
             },
         )
     assert response.status_code == 201, response.text
@@ -404,6 +406,7 @@ def test_queue_unavailable_returns_503_and_marks_check_failed(
                         guidelines_file,
                         _media_type(guidelines),
                     ),
+                    "ruleset_id": (None, "base"),
                 },
             )
         assert response.status_code == 503, response.text

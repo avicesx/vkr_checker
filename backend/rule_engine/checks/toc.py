@@ -1,6 +1,7 @@
 """Семейство оглавления: записи, приложения, покрытие заголовков."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -80,6 +81,21 @@ def _parse_appendix_caption(text: str) -> Optional[Tuple[Optional[str], str]]:
     if marker is not None:
         return None, (marker.group("title") or "").strip()
     return None
+
+
+RE_APPENDIX_CONTINUATION = re.compile(
+    r"^продолжение\s+приложени[яе]\b", re.IGNORECASE
+)
+
+
+def _is_appendix_continuation(title: str) -> bool:
+    """Является ли заголовок служебной строкой «Продолжение ПРИЛОЖЕНИЯ …».
+
+    Такие строки повторяют приложение на следующей странице и не являются
+    самостоятельным разделом, который должен быть перечислен в оглавлении.
+    """
+    collapsed = " ".join((title or "").split())
+    return bool(RE_APPENDIX_CONTINUATION.match(collapsed))
 
 
 def _collect_appendix_evidence(
@@ -554,6 +570,11 @@ def _check_toc_rule(
                         continue
                     if not _section_matches(spec, entry_record):
                         continue
+                    if entry_record.node.semantic_role == "appendix":
+                        # У приложения в оглавлении стоит его буква («ПРИЛОЖЕНИЕ А»),
+                        # а не номер раздела: «не нумеруются» относится к номерам
+                        # разделов, буква приложения — часть его названия.
+                        continue
                     has_entry_number = bool(entry.extracted_number)
                     if spec.require_number and not has_entry_number:
                         expected_values["entry_number"] = True
@@ -595,6 +616,13 @@ def _check_toc_rule(
         for spec in expected.required_entries:
             for record in headings:
                 if not _section_matches(spec, record):
+                    continue
+                if (
+                    record.node.semantic_role == "appendix"
+                    and _is_appendix_continuation(record.node.title)
+                ):
+                    # «Продолжение ПРИЛОЖЕНИЯ Б» — служебная строка переноса
+                    # приложения на другую страницу, а не отдельное приложение.
                     continue
                 if (
                     expected.max_depth is not None

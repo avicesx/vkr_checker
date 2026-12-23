@@ -15,7 +15,11 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
 from app import statuses
-from app.artifact_names import document_stem, user_report_filename
+from app.artifact_names import (
+    document_stem,
+    user_report_filename,
+    user_report_pdf_filename,
+)
 from app.errors import error_next_step, error_retryable
 from app.migrations import apply_migrations
 from app.models import UploadedCheck
@@ -77,6 +81,8 @@ class CheckStore:
         guidelines_content: bytes,
         thesis_pdf_filename: str | None = None,
         thesis_pdf_content: bytes | None = None,
+        *,
+        ruleset_id: str | None = None,
     ) -> CheckResponse:
         check_id = str(uuid4())
         created_at = datetime.now(timezone.utc)
@@ -118,6 +124,7 @@ class CheckStore:
                         ),
                         guidelines_filename=guidelines_filename,
                         guidelines_path=str(final_dir / guidelines_path.name),
+                        ruleset_id=ruleset_id,
                     )
                 )
         except Exception:
@@ -138,6 +145,7 @@ class CheckStore:
             advice_count=0,
             unchecked_count=0,
             result_available=False,
+            ruleset_id=ruleset_id,
         )
 
     def mark_enqueue_failed(
@@ -220,6 +228,28 @@ class CheckStore:
         check = self._require_completed_check(check_id)
         return user_report_filename(check.thesis_filename)
 
+    def read_report_pdf(self, check_id: str) -> bytes | None:
+        """Возвращает пользовательский PDF-отчёт готовой проверки.
+
+        Семантика та же, что у :meth:`read_report_markdown`: ``None`` означает
+        отсутствующий или исчезнувший файл, неизвестная проверка — исключение
+        :class:`CheckNotFoundError`, незавершённая — :class:`CheckNotReadyError`.
+        Необязательный отчёт читается только из ``results/<check_id>``.
+        """
+        check = self._require_completed_check(check_id)
+        report_path = self._resolve_stored_file(self._report_pdf_path(check))
+        if report_path is None:
+            return None
+        try:
+            return report_path.read_bytes()
+        except OSError:
+            return None
+
+    def report_pdf_download_name(self, check_id: str) -> str:
+        """Возвращает имя ``<stem>_report.pdf`` для Content-Disposition."""
+        check = self._require_completed_check(check_id)
+        return user_report_pdf_filename(check.thesis_filename)
+
     def _require_completed_check(self, check_id: str) -> UploadedCheck:
         with self.session_factory() as session:
             check = session.scalar(
@@ -259,6 +289,7 @@ class CheckStore:
                 error_next_step(check.error_code) if check.error_code else None
             ),
             retryable=error_retryable(check.error_code) if check.error_code else False,
+            ruleset_id=check.ruleset_id,
             queued_at=check.queued_at,
             started_at=check.started_at,
             finished_at=check.finished_at,
@@ -267,6 +298,11 @@ class CheckStore:
     def _report_markdown_path(self, check: UploadedCheck) -> str:
         """Относительный путь пользовательского отчёта в каталоге результатов."""
         filename = user_report_filename(check.thesis_filename)
+        return (PurePosixPath("results") / check.id / filename).as_posix()
+
+    def _report_pdf_path(self, check: UploadedCheck) -> str:
+        """Относительный путь пользовательского PDF-отчёта."""
+        filename = user_report_pdf_filename(check.thesis_filename)
         return (PurePosixPath("results") / check.id / filename).as_posix()
 
     def _resolve_stored_file(self, stored_path: str | None) -> Path | None:

@@ -9,7 +9,17 @@ from __future__ import annotations
 
 from conftest import DocxPackageBuilder
 from parser.docx.pipeline import DocxParserPipeline
-from parser.core.schema import ParsedDocxDocument
+from parser.core.schema import (
+    DocumentMeta,
+    DocumentTreeNode,
+    GlobalSettings,
+    HeadingMetadata,
+    PageCountInfo,
+    ParagraphBlock,
+    ParagraphPropertiesEffective,
+    ParsedDocxDocument,
+    ThemeData,
+)
 from rule_engine import RuleCheckReport, RuleEngine, RuleSet
 
 TEXT = """
@@ -318,3 +328,179 @@ def test_heading_rules_ignore_body_paragraphs(docx_builder: DocxPackageBuilder) 
     assert report.summary.violations_total == 0
     assert report.summary.objects_checked == 1
 
+
+def test_alignment_by_role_allows_left_chapters_and_centers_intro(
+    docx_builder: DocxPackageBuilder,
+) -> None:
+    """Калибровка МПГУ (#28): главы и подразделы слева, введение — по центру.
+
+    Регрессия ложных срабатываний: в работах МПГУ главы и подразделы
+    выровнены по левому краю (с абзацным отступом), а введение, заключение и
+    титулы — по центру. Правило с alignment_by_role принимает оба варианта
+    для main_chapter/sub_section и по-прежнему требует центр для остальных
+    ролей: правое подразделение и введение слева остаются нарушениями.
+    """
+    body = (
+        _heading("ВВЕДЕНИЕ", 1, "center")
+        + TEXT
+        + _heading("1 Раздел", 1, "left")
+        + TEXT
+        + _heading("1.1 Подраздел", 2, "left")
+        + TEXT
+        + _heading("1.2 Подраздел", 2, "right")
+        + TEXT
+        + _heading("ЗАКЛЮЧЕНИЕ", 1, "left")
+        + TEXT
+    )
+    rule = _format_rule(
+        params={
+            "alignment": "center",
+            "alignment_by_role": {
+                "main_chapter": ["left", "both", "center"],
+                "sub_section": ["left", "both", "center"],
+            },
+        }
+    )
+
+    report = _check(docx_builder, body, rule)
+
+    assert report.summary.violations_total == 2
+    found = {v.location.snippet: v.found["alignment"] for v in report.violations}
+    assert found == {"1.2 Подраздел": "right", "ЗАКЛЮЧЕНИЕ": "left"}
+    expected = {v.location.snippet: v.expected["alignment"] for v in report.violations}
+    assert expected["1.2 Подраздел"] == ["left", "both", "center"]
+    assert expected["ЗАКЛЮЧЕНИЕ"] == "center"
+
+
+def test_alignment_by_role_rejects_unknown_role() -> None:
+    """Словарь ролей валидируется схемой: опечатка в роли не проходит молча."""
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RuleSet.model_validate(
+            {
+                "ruleset_id": "headings",
+                "ruleset_version": "1.0.0",
+                "rules": [
+                    _format_rule(
+                        params={"alignment_by_role": {"main_chaptr": ["left"]}}
+                    )
+                ],
+            }
+        )
+
+
+def _pdf_heading_document(alignment: str, lines: int) -> ParsedDocxDocument:
+    """Синтетический PDF-only документ с одним заголовком-главой."""
+    return ParsedDocxDocument(
+        parse_mode="pdf_only",
+        meta=DocumentMeta(filename="vkr.pdf", file_sha256="0" * 64),
+        settings=GlobalSettings(),
+        theme=ThemeData(),
+        page_count=PageCountInfo(
+            total_pages=3, method="geometric_estimation", confidence="medium"
+        ),
+        blocks=[
+            ParagraphBlock(
+                block_id="p1",
+                section_idx=0,
+                container_type="body",
+                page_start_est=3,
+                page_end_est=3,
+                text_raw="1 Проектирование интерфейсов",
+                text_visible="1 Проектирование интерфейсов",
+                heading_info=HeadingMetadata(
+                    detection_confidence="structural_keyword_match",
+                    heading_kind="structural_unnumbered",
+                    level=1,
+                    clean_title_text="Проектирование интерфейсов",
+                ),
+                pdf_total_lines_count=lines,
+                effective_props=ParagraphPropertiesEffective(
+                    alignment=alignment,  # type: ignore[arg-type]
+                    alignment_source="pdf_estimate",
+                ),
+            )
+        ],
+        document_tree=[
+            DocumentTreeNode(
+                node_id="n1",
+                title="1 Проектирование интерфейсов",
+                level=1,
+                semantic_role="main_chapter",
+                page_start_est=3,
+                page_end_est=3,
+                heading_block_id="p1",
+                direct_block_ids=["p1"],
+            )
+        ],
+    )
+
+
+def test_pdf_single_line_heading_estimated_right_matches_allowed_both() -> None:
+    """PDF: однострочный заголовок, выключенный по ширине, оценён как right.
+
+    Парсер помечает однострочную последнюю строку выключенного абзаца с
+    красной строкой как «right». Если роль допускает «both», это не нарушение;
+    для многострочного заголовка и для роли без «both» оценка остаётся в силе.
+    """
+    ruleset = RuleSet.model_validate(
+        {
+            "ruleset_id": "headings",
+            "ruleset_version": "1.0.0",
+            "rules": [
+                _format_rule(
+                    params={
+                        "alignment": "center",
+                        "alignment_by_role": {
+                            "main_chapter": ["left", "both", "center"]
+                        },
+                    }
+                )
+            ],
+        }
+    )
+    engine = RuleEngine(ruleset)
+
+    single = engine.check(_pdf_heading_document("right", 1))
+    multi = engine.check(_pdf_heading_document("right", 3))
+    strict = RuleEngine(
+        RuleSet.model_validate(
+            {
+                "ruleset_id": "headings",
+                "ruleset_version": "1.0.0",
+                "rules": [_format_rule(params={"alignment": "center"})],
+            }
+        )
+    ).check(_pdf_heading_document("right", 1))
+
+    assert single.summary.violations_total == 0
+    assert multi.summary.violations_total == 1
+    assert multi.violations[0].found == {"alignment": "right"}
+    assert strict.summary.violations_total == 1
+
+
+def test_mpgu_profile_declares_calibrated_heading_and_caption_alignment() -> None:
+    """Профиль МПГУ фиксирует калибровку #28 и #52 в данных правил."""
+    from rule_engine import load_profile_ruleset
+
+    ruleset = load_profile_ruleset("mpgu")
+
+    heading = ruleset.get_rule("heading_alignment")
+    caption = ruleset.get_rule("caption_format_tables")
+    assert heading is not None and caption is not None
+    assert heading.params.alignment == "center"
+    assert heading.params.alignment_by_role["main_chapter"] == [
+        "left",
+        "both",
+        "center",
+    ]
+    assert heading.params.alignment_by_role["sub_section"] == [
+        "left",
+        "both",
+        "center",
+    ]
+    assert "appendix" in heading.target.exclude_roles
+    assert caption.params.alignment == "center"
+    assert caption.params.capitalize_first_letter is True
