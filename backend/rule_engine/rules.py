@@ -602,6 +602,15 @@ class HeadingFormatExpectation(BaseModel):
         default=None,
         description="Ожидаемое выравнивание абзаца заголовка (effective_props.alignment)",
     )
+    alignment_by_level: Optional[Dict[int, List[Literal[
+        "left", "center", "right", "both", "distribute"
+    ]]]] = Field(
+        default=None,
+        description=(
+            "Допустимое выравнивание по уровням заголовка (record.node.level): "
+            "например, {1: ['center'], 2: ['both']}. Имеет приоритет над alignment"
+        ),
+    )
     font: Optional[FontExpectation] = Field(
         default=None,
         description=(
@@ -646,6 +655,7 @@ class HeadingFormatExpectation(BaseModel):
             and self.trailing_dot_in_number == "any"
             and self.case == "any"
             and self.alignment is None
+            and self.alignment_by_level is None
             and self.font is None
             and self.underline == "any"
             and self.space_after_lines is None
@@ -1961,6 +1971,20 @@ class AlignmentExpectation(BaseModel):
     alignment: Literal["left", "center", "right", "justify"] = Field(
         description="Ожидаемое выравнивание: left, center, right или justify (по ширине)",
     )
+    entity_types: Optional[List[Literal["figure", "table", "appendix"]]] = Field(
+        default=None,
+        description=(
+            "Для scope=captions: какие виды подписей проверять "
+            "(пусто — все). Например, ['figure'] исключает подписи таблиц"
+        ),
+    )
+    row_scope: Literal["all", "header", "data"] = Field(
+        default="all",
+        description=(
+            "Для scope=table_cells: all — все строки; header — только шапка "
+            "(is_tbl_header или первая строка таблицы row_idx=0); data — прочие строки"
+        ),
+    )
 
     @field_validator("alignment", mode="before")
     @classmethod
@@ -2608,6 +2632,14 @@ class ListFormatExpectation(BaseModel):
         description=(
             "Запрещать маркеры, не описанные для уровня: без этого уровня с "
             "описанием проверяются только на вхождение"
+        ),
+    )
+    normalize_levels: bool = Field(
+        default=False,
+        description=(
+            "Сжимать фактические уровни списка: если документ использует "
+            "только уровни 2–3, они считаются первым и вторым уровнями. "
+            "Полезно, когда автор сдвинул отступы в Word, а перечень один"
         ),
     )
 
@@ -3333,6 +3365,14 @@ class RuleSet(BaseModel):
             "переопределения по rule_id"
         ),
     )
+    disabled_rule_ids: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Правила базового набора, которые в этом профиле не применяются: "
+            "методичка вуза не устанавливает такое требование. Действует только "
+            "в профиле с extends; неизвестный rule_id — ошибка загрузки"
+        ),
+    )
     rules: List[Rule] = Field(min_length=1, description="Перечень правил")
 
     @field_validator("ruleset_id", "ruleset_version")
@@ -3434,12 +3474,32 @@ def merge_ruleset(base: RuleSet, overlay: RuleSet) -> RuleSet:
     добавляются в конец. Идентификатор и версия берутся у профиля, поэтому
     профиль остается самостоятельным набором для движка.
     """
+    disabled = set(overlay.disabled_rule_ids)
+    base_ids = {rule.rule_id for rule in base.rules}
+    unknown_disabled = sorted(disabled - base_ids)
+    if unknown_disabled:
+        raise ValueError(
+            f"Профиль {overlay.ruleset_id!r}: disabled_rule_ids ссылается на "
+            f"отсутствующие в базовом наборе правила: {unknown_disabled}"
+        )
     overrides = {rule.rule_id: rule for rule in overlay.rules}
+    overridden_and_disabled = sorted(disabled & set(overrides))
+    if overridden_and_disabled:
+        raise ValueError(
+            f"Профиль {overlay.ruleset_id!r}: правило одновременно переопределено "
+            f"и отключено: {overridden_and_disabled}"
+        )
     merged: List[Rule] = []
     for rule in base.rules:
         replacement = overrides.pop(rule.rule_id, None)
         merged.append(replacement if replacement is not None else rule)
     merged.extend(overrides.values())
+    merged = [rule for rule in merged if rule.rule_id not in disabled]
+    if not merged:
+        raise ValueError(
+            f"Профиль {overlay.ruleset_id!r}: после отключения правил не осталось "
+            "ни одного правила"
+        )
     payload = overlay.model_dump()
     payload["rules"] = [rule.model_dump() for rule in merged]
     return RuleSet.model_validate(payload)

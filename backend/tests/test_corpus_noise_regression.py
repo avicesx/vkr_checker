@@ -240,7 +240,7 @@ URGPU_NOISE_BASELINE_BY_RULE: Dict[str, int] = {
     "required_sections_chapters": 1,
     "toc_format_default": 1,
     "bibliography_format_dot_dash": 350,
-    "caption_reference_appendix": 0,
+    "caption_reference_appendix": 9,
     "caption_placement_table": 10,
     "caption_placement_figure": 5,
     "caption_placement_appendix": 8,
@@ -252,7 +252,7 @@ URGPU_NOISE_BASELINE_BY_RULE: Dict[str, int] = {
     "appendix_order_default": 0,
     "title_page_content_default": 4,
 }
-URGPU_NOISE_BASELINE = 827
+URGPU_NOISE_BASELINE = 836
 
 #: Итог корпуса после правок f1–f6, t12 и t23: font 0, indent 45 (36 — реальный
 #: ноль красной строки в DOCX, 9 — измеренные нули в PDF после перевода

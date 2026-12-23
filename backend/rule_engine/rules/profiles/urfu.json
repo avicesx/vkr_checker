@@ -1,8 +1,8 @@
 {
   "ruleset_id": "urfu-vkr-profile",
-  "ruleset_version": "2.0.0",
+  "ruleset_version": "2.3.0",
   "extends": "vkr-rule-engine-test",
-  "description": "Профиль УрФУ: Times New Roman 14 pt, отступ 12,5 мм, полуторный интервал, поля 30/15/20/20 мм, лист A4, номер страницы снизу по центру",
+  "description": "Профиль УрФУ: Times New Roman 14 pt, отступ 12,5 мм, полуторный интервал, поля 30/15/20/20 мм, лист A4, номер страницы снизу по центру Профиль дополнен по разметке тимлида (3 работы, 130 требований УрФУ).",
   "rules": [
     {
       "rule_id": "font_body_text",
@@ -93,6 +93,173 @@
         "zone": "footer",
         "alignment": "center"
       }
+    },
+    {
+      "rule_id": "heading_alignment",
+      "code": "heading_format",
+      "strictness": "error",
+      "message": "Заголовок первого уровня (главы) выравнивается по центру; выравнивание подзаголовков второго уровня не нормируется (для них важен абзацный отступ)",
+      "quote": "Методические указания УрФУ и разметка тимлида, #256: заголовки первого уровня по центру; #258: для второго уровня задан абзацный отступ, требование к выравниванию не установлено",
+      "target": {
+        "scope": "headings",
+        "exclude_roles": [
+          "title_page",
+          "task_sheet",
+          "appendix"
+        ]
+      },
+      "params": {
+        "alignment_by_level": {
+          "1": [
+            "center"
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "inline_reference_format_body",
+      "code": "inline_reference_format",
+      "strictness": "error",
+      "message": "Ссылка на источник оформлена в квадратных скобках с номером источника; номер страницы необязателен",
+      "quote": "Методические указания УрФУ: ссылки [N] в квадратных скобках, сквозная нумерация",
+      "target": {
+        "scope": "body_text"
+      },
+      "params": {
+        "ref_type": "bibliography",
+        "style": "square_brackets",
+        "require_page": false,
+        "require_number": true
+      }
+    },
+    {
+      "rule_id": "font_table_cells",
+      "code": "font",
+      "strictness": "error",
+      "message": "Текст таблиц и подписей к таблицам набирается Times New Roman, 12 pt или крупнее (14 pt — тоже норма)",
+      "quote": "Методические указания УрФУ, с. 55: размер шрифта в таблицах — 12 пт или крупнее",
+      "target": {
+        "scope": "table_cells"
+      },
+      "params": {
+        "family": "Times New Roman",
+        "min_size_pt": 12.0,
+        "size_tolerance_pt": 0.5
+      }
+    },
+    {
+      "rule_id": "caption_placement_table",
+      "code": "caption_placement",
+      "strictness": "error",
+      "message": "Наименование таблицы размещено над таблицей слева без абзацного отступа с прописной буквы: «Таблица N — Наименование»",
+      "quote": "Методические указания УрФУ, с. 55: наименование таблицы над таблицей слева без абзацного отступа",
+      "target": {
+        "scope": "captions"
+      },
+      "params": {
+        "entity_type": "table",
+        "position": "above_table",
+        "alignment": "left",
+        "forbid_quotes": true,
+        "prefix_word": "Таблица",
+        "require_number": true,
+        "title_case": "capitalized"
+      }
+    },
+    {
+      "rule_id": "alignment_captions",
+      "code": "alignment",
+      "strictness": "error",
+      "message": "Подписи рисунков выравниваются по центру (подписи таблиц по УрФУ — слева и проверяются правилом caption_placement_table)",
+      "quote": "Методические указания УрФУ: подписи рисунков по центру, наименования таблиц слева",
+      "target": {
+        "scope": "captions"
+      },
+      "params": {
+        "alignment": "center",
+        "entity_types": [
+          "figure"
+        ]
+      }
+    },
+    {
+      "rule_id": "alignment_table_cells",
+      "code": "alignment",
+      "strictness": "error",
+      "message": "Заголовки граф таблицы выравниваются по центру (шапка — первая строка таблицы)",
+      "quote": "Методические указания УрФУ, с. 55: заголовки граф по центру",
+      "target": {
+        "scope": "table_cells"
+      },
+      "params": {
+        "alignment": "center",
+        "row_scope": "header"
+      }
+    },
+    {
+      "rule_id": "list_format_default",
+      "code": "list_format",
+      "strictness": "error",
+      "message": "Перечисления: основной уровень — тире или строчная русская буква со скобкой; вложенный уровень — цифра или буква со скобкой",
+      "quote": "Методические указания УрФУ, с. 54: маркеры перечислений — тире, буквы со скобкой, арабские цифры со скобкой",
+      "target": {
+        "scope": "body_paragraphs"
+      },
+      "params": {
+        "level_markers": [
+          {
+            "level": 0,
+            "allowed": [
+              "hyphen",
+              "dash",
+              "arabic_parenthesis",
+              "russian_letter_parenthesis"
+            ]
+          },
+          {
+            "level": 1,
+            "allowed": [
+              "arabic_parenthesis",
+              "russian_letter_parenthesis"
+            ]
+          }
+        ],
+        "forbid_other_markers": true
+      }
+    },
+    {
+      "rule_id": "table_layout_borders",
+      "code": "table_layout",
+      "strictness": "error",
+      "message": "Таблица ограничена линиями со всех сторон; ширина таблицы не проверяется, поскольку методичка УрФУ её не нормирует",
+      "quote": "Методические указания УрФУ, с. 55: таблица ограничена линиями слева, справа, сверху и снизу",
+      "target": {
+        "scope": "table_cells"
+      },
+      "params": {
+        "require_all_sides_borders": true,
+        "require_full_text_width": false
+      }
+    },
+    {
+      "rule_id": "caption_format_tables",
+      "code": "caption_format",
+      "strictness": "error",
+      "message": "Название таблицы начинается с прописной буквы и не заканчивается точкой; номер отделён от названия",
+      "quote": "Методические указания УрФУ и разметка тимлида, #293–#294: «Таблица N — Наименование» с прописной буквы, без точки в конце",
+      "target": {
+        "scope": "captions"
+      },
+      "params": {
+        "entity_type": "table",
+        "separator": "dash",
+        "require_trailing_dot": false,
+        "capitalize_first_letter": true
+      }
     }
+  ],
+  "disabled_rule_ids": [
+    "document_volume",
+    "title_page_content_default"
   ]
 }

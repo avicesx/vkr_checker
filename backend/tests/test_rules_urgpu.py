@@ -136,12 +136,14 @@ def _heading(
     role: str = "main_chapter",
     page: int = 2,
     title: Optional[str] = None,
+    page_break_before: bool = False,
 ) -> ParagraphBlock:
     """Создает абзац-заголовок уровня ``level``."""
     return _para(
         block_id,
         text,
         page=page,
+        page_break_before=page_break_before,
         heading=HeadingMetadata(
             detection_confidence="structural_keyword_match",
             heading_kind="structural_unnumbered",
@@ -1249,7 +1251,37 @@ def test_required_sections_too_many_chapters() -> None:
 
 
 def test_heading_page_break_forbidden_role() -> None:
-    """Подраздел, начатый с нового листа, ловится запрещающим параметром."""
+    """Подраздел с явным разрывом страницы ловится запрещающим параметром."""
+    document = _doc(
+        blocks=[
+            _para("prev", "Текст предыдущего раздела", page=2),
+            _heading(
+                "h1",
+                "1.1 Подраздел",
+                level=2,
+                role="sub_section",
+                page=3,
+                page_break_before=True,
+            ),
+        ],
+        tree=[_node("n1", "1.1 Подраздел", role="sub_section", level=2, heading_block_id="h1", page_start=3, page_end=3)],
+    )
+    engine = _engine(
+        _rule(
+            "breaks",
+            "heading_page_break",
+            params={"roles": ["main_chapter"], "forbid_new_page_roles": ["sub_section"]},
+        )
+    )
+    report = engine.check(document)
+
+    assert _ids(report, "breaks") == ["breaks:h1"]
+    assert report.violations[0].found["start_page"] == 3
+    assert report.violations[0].found["page_break_before"] is True
+
+
+def test_heading_page_break_forbidden_role_ignores_estimated_transfer() -> None:
+    """Естественный перенос подраздела по оценке страниц — не нарушение."""
     document = _doc(
         blocks=[
             _para("prev", "Текст предыдущего раздела", page=2),
@@ -1266,8 +1298,7 @@ def test_heading_page_break_forbidden_role() -> None:
     )
     report = engine.check(document)
 
-    assert _ids(report, "breaks") == ["breaks:h1"]
-    assert report.violations[0].found["start_page"] == 3
+    assert report.violations == []
 
 
 def test_caption_numbering_schemes_and_appendix() -> None:

@@ -1029,7 +1029,7 @@ REAL_CASES = [
         "2_Смолина_Е_П_РИ_420943_Пояснительная_записка_к_ВКР_1.pdf",
         52,
         375,
-        123,
+        121,
         2,
     ),
     (
@@ -1118,10 +1118,10 @@ def test_acceptance_real_pdf_is_annotated_without_loss(
         # Смолина: pdf_only — оба правила разрывов страниц не проверяются,
         # поэтому у сводки есть второй блок, а подсветки красные и жёлтые.
         content = summary[0][2]["content"]
-        assert "Не проверено в PDF: 30 правил" in content
+        assert "Не проверено в PDF: 29 правил" in content
         assert "Формат не позволяет" in content
         assert "В документе нечего проверять" in content
-        assert result.unchecked_count == 30
+        assert result.unchecked_count == 29
         assert set(_highlight_colors(out)) == {(1.0, 0.0, 0.0), (1.0, 0.62, 0.0)}
 
     reparsed = parse_pdf(out)

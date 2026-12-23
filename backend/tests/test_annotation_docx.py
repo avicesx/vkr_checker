@@ -669,16 +669,16 @@ def test_real_document_table_mode(tmp_path: Path) -> None:
         options=AnnotationOptions(granularity=Granularity.TABLE),
     )
 
-    assert len(report.violations) == 804
-    assert result.findings_total == 804
-    assert result.findings_anchored + result.findings_unplaced == 804
-    assert result.comments_added == 299  # 298 групп + сводка
-    assert len(result.groups) == 298
+    assert len(report.violations) == 493
+    assert result.findings_total == 493
+    assert result.findings_anchored + result.findings_unplaced == 493
+    assert result.comments_added == 292  # 291 группа + сводка
+    assert len(result.groups) == 291
     assert result.findings_unplaced == 2
     assert result.is_complete
-    assert len(comment_ids(out)) == 299
+    assert len(comment_ids(out)) == 292
     # Типы находок не смешиваются, а непроверенное живёт вторым блоком сводки.
-    assert result.kind_counts == {"error": 656, "warning": 121, "advice": 27}
+    assert result.kind_counts == {"error": 345, "warning": 121, "advice": 27}
     assert result.unchecked_count == 17
     summaries = [
         comment.text
@@ -686,7 +686,7 @@ def test_real_document_table_mode(tmp_path: Path) -> None:
         if "Не проверено автоматически:" in comment.text
     ]
     assert len(summaries) == 1
-    assert "Замечания без точного места: 2 из 804" in summaries[0]
+    assert "Замечания без точного места: 2 из 493" in summaries[0]
     assert "В документе нечего проверять:" in summaries[0]
     # Дефект D-2: ни один диапазон не пустой (накрывает хотя бы один ``w:t``).
     assert empty_range_ids(out) == []
@@ -718,13 +718,13 @@ def test_real_document_block_mode(tmp_path: Path) -> None:
         options=AnnotationOptions(granularity=Granularity.BLOCK),
     )
 
-    assert result.findings_total == 804
-    assert result.comments_added == 594  # 593 группы + сводка
-    assert len(result.groups) == 593
-    assert result.findings_anchored == 801
-    assert result.findings_unplaced == 3
+    assert result.findings_total == 493
+    assert result.comments_added == 292  # 291 группа + сводка
+    assert len(result.groups) == 291
+    assert result.findings_anchored == 491
+    assert result.findings_unplaced == 2
     assert result.is_complete
-    assert len(comment_ids(out)) == 594
+    assert len(comment_ids(out)) == 292
     # Дефекты D-2 и D-8: ни пустых, ни перекрещивающихся диапазонов.
     assert empty_range_ids(out) == []
     assert crossing_pairs(out) == []
@@ -734,8 +734,8 @@ def test_real_document_block_mode(tmp_path: Path) -> None:
 def test_real_documents_table_mode_counts(tmp_path: Path) -> None:
     """Бикчуркина 212 и Бутаков 221 комментария в режиме TABLE."""
     expected = {
-        "2_Бикчуркина_Р_А_РИ_420933_Пояснительная_записка_ВКР.docx": 212,
-        "2_Бутаков_Н_С_РИ_420932_Пояснительная_записка_ВКР_1.docx": 221,
+        "2_Бикчуркина_Р_А_РИ_420933_Пояснительная_записка_ВКР.docx": 211,
+        "2_Бутаков_Н_С_РИ_420932_Пояснительная_записка_ВКР_1.docx": 272,
     }
     for name, comments in expected.items():
         source = _sample_or_skip(name)
@@ -759,9 +759,9 @@ def test_real_document_reannotation_replace(tmp_path: Path) -> None:
     first_result = write(str(source), str(first), parsed=report, options=options)
     second_result = write(str(first), str(second), parsed=report, options=options)
 
-    assert first_result.comments_added == second_result.comments_added == 299
-    assert len(comment_ids(second)) == 299
-    assert second_result.findings_total == 804
+    assert first_result.comments_added == second_result.comments_added == 292
+    assert len(comment_ids(second)) == 292
+    assert second_result.findings_total == 493
     assert second_result.is_complete
 
 

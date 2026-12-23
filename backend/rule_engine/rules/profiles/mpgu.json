@@ -1,8 +1,8 @@
 {
   "ruleset_id": "mpgu-vkr-profile",
-  "ruleset_version": "2.0.0",
+  "ruleset_version": "2.1.0",
   "extends": "vkr-rule-engine-test",
-  "description": "Профиль МПГУ: Times New Roman 14 pt, отступ 12,5 мм, полуторный интервал, поля 30/15/20/20 мм, номер страницы сверху по центру",
+  "description": "Профиль МПГУ: Times New Roman 14 pt, отступ 12,5 мм, полуторный интервал, поля 30/15/20/20 мм, номер страницы сверху по центру Профиль дополнен по разметке тимлида: подпись рисунка над объектом и «Рис. N», заглавная буква в названии таблицы, алфавитный список литературы, нумерация глав со словом «Глава».",
   "rules": [
     {
       "rule_id": "font_body_text",
@@ -76,6 +76,100 @@
       "params": {
         "zone": "header",
         "alignment": "center"
+      }
+    },
+    {
+      "rule_id": "caption_placement_figure",
+      "code": "caption_placement",
+      "strictness": "error",
+      "message": "Название рисунка размещается над иллюстрацией; обозначение — «Рис. N»",
+      "quote": "Методические указания МПГУ и разметка тимлида, #46 и #67: обозначение «Рис. N», название над иллюстрацией",
+      "target": {
+        "scope": "captions"
+      },
+      "params": {
+        "entity_type": "figure",
+        "position": "above_object",
+        "prefix_word": "Рис.",
+        "require_number": true,
+        "forbid_quotes": true
+      }
+    },
+    {
+      "rule_id": "caption_format_figures",
+      "code": "caption_format",
+      "strictness": "error",
+      "message": "Подпись рисунка начинается с сокращения «Рис.», а не с полного слова «Рисунок»",
+      "quote": "Методические указания МПГУ и разметка тимлида, #46: обозначение «Рис. N»",
+      "target": {
+        "scope": "captions"
+      },
+      "params": {
+        "entity_type": "figure",
+        "separator": "dash",
+        "require_trailing_dot": false,
+        "prefix_words": [
+          "Рис."
+        ]
+      }
+    },
+    {
+      "rule_id": "caption_format_tables",
+      "code": "caption_format",
+      "strictness": "error",
+      "message": "Тематический заголовок таблицы начинается с прописной буквы и не заканчивается точкой",
+      "quote": "Методические указания МПГУ и разметка тимлида, #52: заголовок таблицы с прописной буквы, без точки",
+      "target": {
+        "scope": "captions"
+      },
+      "params": {
+        "entity_type": "table",
+        "separator": "dash",
+        "require_trailing_dot": false,
+        "capitalize_first_letter": true
+      }
+    },
+    {
+      "rule_id": "bibliography_order",
+      "code": "bibliography_order",
+      "strictness": "error",
+      "message": "Список литературы расположен в алфавитном порядке",
+      "quote": "Методические указания МПГУ и разметка тимлида, #87: алфавитный порядок списка литературы",
+      "target": {
+        "scope": "bibliography"
+      },
+      "params": {
+        "start_at": 1,
+        "allow_gaps": false,
+        "allow_duplicates": false,
+        "allow_groups": false,
+        "sort": "alphabetical"
+      }
+    },
+    {
+      "rule_id": "heading_numbering",
+      "code": "heading_numbering",
+      "strictness": "error",
+      "message": "Главы нумеруются с указанием слова «Глава» (по МПГУ — римскими цифрами: «Глава I.»)",
+      "quote": "Методические указания МПГУ и разметка тимлида, #38: «Глава I.»",
+      "target": {
+        "scope": "headings",
+        "exclude_roles": [
+          "title_page",
+          "task_sheet",
+          "appendix"
+        ]
+      },
+      "params": {
+        "check_sequence": true,
+        "check_parent_number": true,
+        "check_depth_matches_level": true,
+        "number_ending": "any",
+        "require_number_for_roles": [
+          "main_chapter",
+          "sub_section"
+        ],
+        "number_style": "chapter"
       }
     }
   ]
