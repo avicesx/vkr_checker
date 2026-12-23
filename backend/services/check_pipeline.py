@@ -21,6 +21,7 @@ DOCX-форматы разбираются в ``docx_pdf`` с точными с�
 from __future__ import annotations
 
 import logging
+import json
 import os
 import re
 import shutil
@@ -42,7 +43,11 @@ from app.errors import (
     error_spec,
     is_encrypted_document,
 )
-from app.artifact_names import document_stem, user_report_filename
+from app.artifact_names import (
+    document_stem,
+    user_report_filename,
+    user_report_pdf_filename,
+)
 from app.models import Finding, UploadedCheck
 from parser.core.schema import ParsedDocument
 from rule_engine import RuleEngine
@@ -50,10 +55,13 @@ from rule_engine.findings import RuleCheckReport
 from rule_engine.rules import RuleSet
 from services.annotation import annotate_document
 from services.document_parsing import DocumentConversionError, parse_document
-from services.rulesets import RulesetSpec, resolve_ruleset_for_check
+from services.check_rulesets import ResolvedCheckRuleset, resolve_check_ruleset
+from services.guideline_registry import RulesetRegistryError
+from services.rulesets import RulesetResolutionError, RulesetSpec
 from violation_reports import (
     ViolationReport,
     build_violation_report,
+    render_report_pdf,
     render_user_markdown,
 )
 
@@ -160,6 +168,7 @@ class CheckResult:
 class _CheckRow:
     thesis_path: str
     thesis_filename: str
+    guidelines_filename: str
     ruleset_id: Optional[str]
     thesis_pdf_path: Optional[str] = None
 
@@ -366,6 +375,7 @@ def _load_check(session_factory: _SESSION_FACTORY, check_id: str) -> Optional[_C
         return _CheckRow(
             thesis_path=check.thesis_path,
             thesis_filename=check.thesis_filename,
+            guidelines_filename=check.guidelines_filename,
             ruleset_id=check.ruleset_id,
             thesis_pdf_path=check.thesis_pdf_path,
         )
@@ -380,10 +390,15 @@ def _thesis_source(raw_path: str, storage_dir: Path) -> Path:
 
 
 def _resolve_ruleset(
+    session_factory: _SESSION_FACTORY,
     row: _CheckRow,
     ruleset: Optional[RulesetSpec],
-) -> RuleSet:
-    return resolve_ruleset_for_check(ruleset, row.ruleset_id)
+) -> ResolvedCheckRuleset:
+    """Выбирает набор с учётом реестра подтверждённых правил, без base по умолчанию."""
+    with session_factory() as session:
+        return resolve_check_ruleset(
+            session, explicit=ruleset, stored=row.ruleset_id
+        )
 
 
 def _set_stage(
@@ -604,10 +619,13 @@ def _run_log(
     unchecked_count: int,
     annotation: Any,
     report_markdown_name: Optional[str] = None,
+    report_pdf_name: Optional[str] = None,
 ) -> str:
     artifacts = ["report.json", "report.md", f"annotated{source.suffix.lower()}"]
     if report_markdown_name:
         artifacts.append(report_markdown_name)
+    if report_pdf_name:
+        artifacts.append(report_pdf_name)
     lines = [
         f"check_id: {check_id}",
         f"source: {source.name}",
@@ -653,7 +671,9 @@ def run_check(
     :param storage_dir: корень хранилища; результаты попадут в
         ``<storage_dir>/results/<check_id>/``.
     :param ruleset: явный набор правил; важнее ``upload_check.ruleset_id``.
-        Без обоих используется базовый набор.
+        Базовый набор выбирается только явно (``base``/``default`` или
+        ``RulesetSpec`` базового профиля); без выбора проверка завершается
+        ``failed/ruleset_not_selected``.
     :param expected_attempt: fencing-токен из ``app.jobs.start_attempt``. Если задан,
         стадии и терминальный статус пишутся только пока строка остаётся
         ``processing`` с этим номером попытки; иначе поднимается
@@ -778,7 +798,47 @@ def run_check(
         )
 
     try:
-        active_ruleset = _resolve_ruleset(row, ruleset)
+        selection = _resolve_ruleset(session_factory, row, ruleset)
+        active_ruleset = selection.engine
+    except RulesetResolutionError as exc:
+        # ``ruleset_unknown`` сохраняет прежний контракт ручного выбора
+        # несуществующего профиля; остальные коды (в первую очередь
+        # ruleset_not_selected) отдают клиенту точную причину.
+        legacy_unknown = exc.code == "ruleset_unknown"
+        code = "ruleset_error" if legacy_unknown else exc.code
+        return _fail(
+            session_factory,
+            check_id,
+            expected_attempt=expected_attempt,
+            code=code,
+            message=(
+                "Не удалось загрузить набор правил: "
+                f"{_describe_exception(exc, source, storage)}"
+                if legacy_unknown
+                else error_spec(code).message
+            ),
+            stage="rules",
+            parse_mode=active_parse_mode,
+            ruleset_id=row.ruleset_id,
+            final_dir=final_dir,
+            staging_dir=None,
+            started_monotonic=started_monotonic,
+        )
+    except RulesetRegistryError as exc:
+        code = exc.code or "ruleset_error"
+        return _fail(
+            session_factory,
+            check_id,
+            expected_attempt=expected_attempt,
+            code=code,
+            message=error_spec(code).message,
+            stage="rules",
+            parse_mode=active_parse_mode,
+            ruleset_id=row.ruleset_id,
+            final_dir=final_dir,
+            staging_dir=None,
+            started_monotonic=started_monotonic,
+        )
     except Exception as exc:
         return _fail(
             session_factory,
@@ -988,9 +1048,23 @@ def run_check(
     finished_at = _utcnow()
     user_report_name = user_report_filename(row.thesis_filename)
     report_markdown_name: Optional[str] = None
+    user_report_pdf_name = user_report_pdf_filename(row.thesis_filename)
+    report_pdf_name: Optional[str] = None
     try:
+        report_payload = json.loads(report.model_dump_json(indent=2))
+        report_payload.update(
+            {
+                "ruleset_id": active_ruleset.ruleset_id,
+                "ruleset_version": active_ruleset.ruleset_version,
+                "ruleset_mode": selection.mode,
+                "ruleset_selector": selection.selector,
+                "guideline_id": selection.guideline_id,
+                "guideline_text_hash": selection.guideline_text_hash,
+            }
+        )
         (staging_dir / "report.json").write_text(
-            report.model_dump_json(indent=2), encoding="utf-8"
+            json.dumps(report_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
         (staging_dir / "report.md").write_text(report.to_markdown(), encoding="utf-8")
         try:
@@ -1013,6 +1087,32 @@ def run_check(
             )
         else:
             report_markdown_name = user_report_name
+        try:
+            (staging_dir / user_report_pdf_name).write_bytes(
+                render_report_pdf(
+                    report,
+                    document_filename=row.thesis_filename,
+                    guidelines_filename=row.guidelines_filename,
+                    profile=active_ruleset.ruleset_id,
+                    ruleset_id=active_ruleset.ruleset_id,
+                    ruleset_version=active_ruleset.ruleset_version,
+                )
+            )
+        except Exception:
+            # PDF, как и пользовательский Markdown, дополняет обязательный
+            # JSON: сбой рендера или шрифта не должен терять находки проверки.
+            try:
+                (staging_dir / user_report_pdf_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            logger.warning(
+                "Проверка %s: не удалось сформировать пользовательский "
+                "PDF-отчёт, остаётся JSON",
+                check_id,
+                exc_info=True,
+            )
+        else:
+            report_pdf_name = user_report_pdf_name
         (staging_dir / "run.log").write_text(
             _run_log(
                 check_id=check_id,
@@ -1029,6 +1129,7 @@ def run_check(
                 unchecked_count=unchecked_count,
                 annotation=annotation,
                 report_markdown_name=report_markdown_name,
+                report_pdf_name=report_pdf_name,
             ),
             encoding="utf-8",
         )

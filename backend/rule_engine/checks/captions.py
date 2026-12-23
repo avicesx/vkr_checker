@@ -52,8 +52,89 @@ def _caption_entities(
     if entity_type == "table":
         return list(index.tables)
     if entity_type == "appendix":
-        return list(index.Apps)
+        return list(index.Apps) or _appendix_entities_from_tree(document)
     return [*index.figures, *index.tables, *index.Apps]
+
+
+def _appendix_entities_from_tree(
+    document: ParsedDocxDocument,
+) -> List[NumberedCaptionEntity]:
+    """Восстанавливает приложения по узлам структуры, если их нет в cross_ref_index.
+
+    DOCX-разбор заполняет ``cross_ref_index.Apps`` всегда, а PDF-разбор в
+    отдельных работах распознаёт заголовки «ПРИЛОЖЕНИЕ А …» только как узлы
+    ``document_tree``. Без этого ссылки на приложения ложно считались
+    непроверяемыми. Упоминания при этом уже извлечены в ``mentions``
+    (``ref_type == "appendix"``), поэтому сопоставляем их по букве/номеру.
+    """
+    index = document.cross_ref_index
+    mentions: Dict[str, List[Any]] = {}
+    for mention in index.mentions:
+        if mention.ref_type != "appendix":
+            continue
+        for target in mention.extracted_targets:
+            key = str(target).strip().upper()
+            if key:
+                mentions.setdefault(key, []).append(mention)
+
+    entities: List[NumberedCaptionEntity] = []
+    used: Set[str] = set()
+    for node in document.document_tree:
+        if getattr(node, "semantic_role", None) != "appendix":
+            continue
+        block_id = getattr(node, "heading_block_id", None)
+        title_raw = str(getattr(node, "title", "") or "").strip()
+        if not block_id or not title_raw:
+            continue
+        first_line = title_raw.splitlines()[0].strip()
+        match = re.match(
+            r"^(ПРИЛОЖЕНИЕ|Приложение|ПРИЛОЖЕНИЯ|Приложения)\s+([A-Za-zА-Яа-яЁё0-9]+)",
+            first_line,
+        )
+        if not match:
+            continue
+        number = match.group(2).strip()
+        key = number.upper()
+        if key in used:
+            continue
+        used.add(key)
+        remainder = title_raw[len(first_line):].strip()
+        # Убираем служебную строку «(обязательное)» / «(рекомендуемое)».
+        remainder = re.sub(
+            r"^\(\s*(обязательное|рекомендуемое|справочное)\s*\)\s*", "", remainder, flags=re.I
+        ).strip()
+        title_text = remainder.splitlines()[0].strip() if remainder else ""
+        related = mentions.get(key, [])
+        entity_id = f"app_derived_{len(entities) + 1:03d}"
+        first = related[0] if related else None
+        if first is not None:
+            for mention in related:
+                if hasattr(mention, "resolved_entity_ids") and entity_id not in mention.resolved_entity_ids:
+                    mention.resolved_entity_ids.append(entity_id)
+        entities.append(
+            NumberedCaptionEntity(
+                entity_id=entity_id,
+                entity_type="appendix",
+                caption_block_id=block_id,
+                structure_node_id=getattr(node, "node_id", None),
+                page_est=int(getattr(node, "page_start_est", 0) or 0),
+                prefix_word="Приложение",
+                number_str=number,
+                numbering_scheme="appendix_based",
+                title_text=title_text,
+                has_trailing_dot=False,
+                is_mentioned_in_text=bool(related),
+                first_mention_block_id=getattr(first, "block_id", None) if first else None,
+                first_mention_page_est=getattr(first, "page_est", None) if first else None,
+                is_mentioned_before_appearance=(
+                    bool(first)
+                    and int(getattr(first, "page_est", 0) or 0)
+                    < int(getattr(node, "page_start_est", 0) or 0)
+                ),
+                all_mention_ids=[getattr(m, "mention_id", "") for m in related],
+            )
+        )
+    return entities
 
 
 def _referenced_caption_entities(
@@ -524,6 +605,7 @@ def _check_caption_format_rule(
     assessed_entities = 0
     skipped_uppercase = 0
     skipped_sentence_case = 0
+    skipped_alignment = 0
     for entity in entities:
         block = blocks.get(entity.caption_block_id)
         expected_values: Dict[str, Any] = {}
@@ -637,6 +719,25 @@ def _check_caption_format_rule(
                         else "Каждое Слово С Заглавной"
                     )
 
+        if expected.alignment is not None:
+            actual_alignment = (
+                block.effective_props.alignment if block is not None else None
+            )
+            if actual_alignment is None:
+                skipped_alignment += 1
+            else:
+                measurable = True
+                if actual_alignment != expected.alignment:
+                    expected_values["alignment"] = expected.alignment
+                    found_values["alignment"] = actual_alignment
+                    expected_parts.append(
+                        f"выравнивание {ALIGNMENT_LABELS[expected.alignment]}"
+                    )
+                    found_parts.append(
+                        "выравнивание "
+                        f"{ALIGNMENT_LABELS.get(actual_alignment, 'не задано')}"
+                    )
+
         if expected.forbid_hyphenation or expected.forbid_break_after_prefix or expected.forbid_number_sign:
             caption_text = (
                 block.text_visible
@@ -693,6 +794,7 @@ def _check_caption_format_rule(
         "entities_assessed": assessed_entities,
         "skipped_uppercase": skipped_uppercase,
         "skipped_sentence_case": skipped_sentence_case,
+        "skipped_alignment": skipped_alignment,
         "mismatches_total": len(violations),
     }
     if assessed_entities == 0:
@@ -979,7 +1081,13 @@ def _check_caption_placement_rule(
             else:
                 checked_alignment += 1
                 measurable = True
-                if actual_alignment != expected.alignment:
+                # Однострочная подпись с выравниванием «по ширине» (both)
+                # визуально начинается слева, как и при alignment=left:
+                # последняя строка абзаца всегда прижата к левому краю.
+                alignment_matches = actual_alignment == expected.alignment or (
+                    expected.alignment == "left" and actual_alignment == "both"
+                )
+                if not alignment_matches:
                     expected_values["alignment"] = expected.alignment
                     found_values["alignment"] = actual_alignment
                     expected_parts.append(ALIGNMENT_LABELS[expected.alignment])

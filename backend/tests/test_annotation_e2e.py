@@ -40,6 +40,7 @@ from services.annotation import (  # noqa: E402
     resolve_ruleset,
 )
 from services.document_parsing import parse_document  # noqa: E402
+from services.rulesets import RulesetResolutionError  # noqa: E402
 
 
 # ----------------------------------------------------------------------
@@ -258,7 +259,10 @@ def test_resolve_ruleset_aliases_profiles_and_path() -> None:
     """base/default, профиль вуза и путь к JSON ведут к загруженным наборам."""
     base = resolve_ruleset("base")
     assert base.ruleset_id == "vkr-rule-engine-test"
-    assert resolve_ruleset(None).ruleset_id == base.ruleset_id
+    # Молчаливого base больше нет: отсутствие выбора — явная ошибка.
+    with pytest.raises(RulesetResolutionError) as excinfo:
+        resolve_ruleset(None)
+    assert excinfo.value.code == "ruleset_not_selected"
     assert resolve_ruleset("default").ruleset_id == base.ruleset_id
 
     urgpu = resolve_ruleset("urgpu")

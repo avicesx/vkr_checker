@@ -51,6 +51,8 @@ def _client(tmp_path: Path) -> TestClient:
             tmp_path / "store",
             database_url=_database_url(),
             admin_token="test-admin-token",
+            enqueuer=lambda _check_id: None,
+            extraction_enqueuer=lambda _extraction_id: None,
         )
     )
 
@@ -62,6 +64,7 @@ def _upload(client: TestClient) -> dict[str, Any]:
         files={
             "thesis": ("thesis.docx", _docx_bytes(), "application/octet-stream"),
             "guidelines": ("guide.docx", _docx_bytes(), "application/octet-stream"),
+            "ruleset_id": (None, "base"),
         },
     )
     assert response.status_code == 201

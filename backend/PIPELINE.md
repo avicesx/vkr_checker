@@ -6,7 +6,7 @@
 
 ## Схема обработки
 
-1. API принимает файл методички (`.docx` или `.pdf`, до 20 МиБ), кладёт его в
+1. API принимает файл методички (`.docx` или `.pdf`, до 100 МиБ), кладёт его в
    `<UPLOAD_STORAGE_DIR>/extractions/<id>/guidelines.<ext>` и создаёт строку в
    таблице `extraction_job` со статусом `queued`.
 2. API ставит задачу `app.extraction_jobs.run_extraction_job` в очередь RQ
@@ -21,7 +21,7 @@
 | `parse_guidelines` | Читает текст методички: DOCX — через `ML/methodic_parser.py`, PDF — через `pdfplumber` (запасной вариант — `pymupdf`). Зашифрованный или повреждённый файл сразу даёт понятную ошибку. |
 | `extract` | Отправляет текст в Ollama (`OLLAMA_BASE_URL`, модель `EXTRACTION_MODEL`) через `ML/contract_extractor.py` и получает JSON по контракту `RULES_CONTRACT.md`. |
 | `validate` | Проверяет ответ по схеме `ML/contract_models.py` и нормализует правила. |
-| `save` | Атомарно пишет `result.json` в каталог извлечения и заполняет `ruleset_id`, `rules_count`, `result_path`. |
+| `save` | Атомарно пишет `result.json` в каталог извлечения, регистрирует `Guideline`, `RuleSet` и `Rule` в PostgreSQL (идемпотентно по хешу текста и содержимому правил) и заполняет `ruleset_id`, `rules_count`, `result_path`. Извлечённый набор получает статус `review`; проверка по нему возможна только после подтверждения правил и набора (см. `services/README.md`). |
 
 4. Успех — статус `completed`; `GET /api/v1/extractions/{id}/result` отдаёт
    `result.json` как вложение. Любая ошибка — `failed` с `error_code`,

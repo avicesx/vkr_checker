@@ -99,6 +99,7 @@ def _upload(
                 "application/octet-stream",
             ),
             "guidelines": ("guide.docx", _docx_bytes(), "application/octet-stream"),
+            "ruleset_id": (None, "base"),
         },
     )
     assert response.status_code == 201

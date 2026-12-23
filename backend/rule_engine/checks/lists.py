@@ -179,12 +179,20 @@ def _check_list_format_rule(
     violations: List[Violation] = []
     checked = 0
     described_levels = {spec.level: spec.allowed for spec in expected.level_markers}
+    present_levels = sorted(
+        {info.level for paragraph in items if (info := paragraph.list_info) is not None and info.level is not None}
+    )
     by_level: Dict[int, int] = {}
     skipped_levels: Dict[int, int] = {}
 
     for paragraph in items:
         info = paragraph.list_info
-        level = info.level
+        raw_level = info.level
+        level = (
+            present_levels.index(raw_level)
+            if expected.normalize_levels and raw_level is not None and raw_level in present_levels
+            else raw_level
+        )
         allowed = _marker_spec(expected, level)
         if allowed is None:
             if level is not None:
@@ -231,6 +239,7 @@ def _check_list_format_rule(
                 str(level): count for level, count in sorted(skipped_levels.items())
             },
             "described_levels": sorted(described_levels),
+            "normalize_levels": expected.normalize_levels,
             "bibliography_skipped": skipped_bibliography,
         },
     )

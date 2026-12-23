@@ -373,29 +373,27 @@ def _check_heading_page_break_rule(
         )
 
     # Разделы из forbid_new_page_roles, наоборот, обязаны продолжаться на
-    # той же странице: перенос такого заголовка на новую страницу — нарушение.
+    # той же странице: намеренный разрыв перед таким заголовком — нарушение.
+    # Естественный перенос вёрсткой (page_start_est следующей страницы) не
+    # считается: абзац может просто не поместиться на предыдущей странице.
+    # Поэтому смотрим только явный pageBreakBefore, а не оценку страницы.
     for record in forbidden_records:
         paragraph = record.paragraph
-        previous_page = _previous_text_page(document, paragraph.block_id)
-        if previous_page is None:
-            continue
-        start_page = _heading_start_page(paragraph)
-        if start_page <= previous_page:
+        if not paragraph.effective_props.page_break_before:
             continue
         violations.append(
             _build_violation(
                 rule,
                 address=paragraph.block_id,
-                location=_heading_location(paragraph, start_page),
-                expected={"start": "same_page"},
+                location=_paragraph_location(paragraph),
+                expected={"page_break_before": False},
                 found={
-                    "start_page": start_page,
-                    "previous_text_page": previous_page,
+                    "page_break_before": True,
+                    "start_page": _heading_start_page(paragraph),
                 },
                 expected_text="параграф не должен начинаться с новой страницы",
                 found_text=(
-                    f"параграф начинается на странице {start_page}, "
-                    f"предыдущий текст заканчивается на странице {previous_page}"
+                    "перед заголовком параграфа установлен явный разрыв страницы"
                 ),
                 confidence=confidence,
             )

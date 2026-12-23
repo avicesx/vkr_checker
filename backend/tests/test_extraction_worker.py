@@ -23,7 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 
@@ -39,7 +39,7 @@ from app.extraction_jobs import (
 from app import rq_queue, rq_worker
 from app.jobs import dispose_engines
 from app.migrations import apply_migrations
-from app.models import ExtractionJob
+from app.models import ExtractionJob, Guideline, Rule, RuleSet
 from app.statuses import (
     STATUS_COMPLETED,
     STATUS_FAILED,
@@ -52,6 +52,7 @@ from extraction.errors import (
     ExtractionUnavailableError,
     GuidelineNotRecognizedError,
 )
+from services.guideline_registry import guideline_text_hash
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
@@ -87,7 +88,8 @@ def database_url() -> str:
         with admin_engine.connect() as connection:
             connection.exec_driver_sql(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                f"WHERE datname = '{name}' AND pid <> pg_backend_pid()"
+                f"WHERE datname = '{name}' AND pid <> pg_backend_pid() "
+                "AND backend_type = 'client backend'"
             )
             connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}"')
         admin_engine.dispose()
@@ -279,6 +281,100 @@ def test_fake_extraction_completes(database_url: str, worker_env: Path) -> None:
     assert response is not None
     assert response.status_label == "готово"
     assert response.result_available is True
+
+    from extraction import runner
+
+    expected_hash = guideline_text_hash(runner.parse_guidelines(source))
+    engine = _engine(database_url)
+    try:
+        with create_session_factory(engine)() as session:
+            guideline = session.scalar(
+                select(Guideline).where(Guideline.text_hash == expected_hash)
+            )
+            assert guideline is not None
+            assert guideline.source == "extraction"
+            assert guideline.title == source.name
+            assert guideline.file_path == str(source)
+            ruleset_row = session.scalar(select(RuleSet).where(RuleSet.guideline_id == guideline.id))
+            assert ruleset_row is not None
+            assert ruleset_row.name == "fake-guideline"
+            assert ruleset_row.status == "review"
+            assert ruleset_row.version == 1
+            stored_rules = session.scalars(
+                select(Rule).where(Rule.ruleset_id == ruleset_row.id).order_by(Rule.id)
+            ).all()
+            assert len(stored_rules) == 2
+            assert all(rule.status == "review" and rule.origin == "llm" for rule in stored_rules)
+    finally:
+        engine.dispose()
+
+
+def test_registry_error_rolls_back_extraction(
+    database_url: str,
+    worker_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Сбой записи рулсета откатывает транзакцию и закрывает задание ошибкой."""
+    from app import extraction_jobs
+    from services.guideline_registry import RulesetRegistryError
+
+    source = _write_docx(
+        worker_env / "registry_failure.docx",
+        ["1. Шрифт Times New Roman, 14 пт", "- Поля: левое 30 мм"],
+    )
+    extraction_id = _create_job(database_url, source)
+    calls = 0
+    engine = _engine(database_url)
+    try:
+        with create_session_factory(engine)() as session:
+            counts_before = (
+                session.scalar(select(func.count(Guideline.id))),
+                session.scalar(select(func.count(RuleSet.id))),
+                session.scalar(select(func.count(Rule.id))),
+            )
+    finally:
+        engine.dispose()
+
+    def fail_registration(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise RulesetRegistryError("ruleset_invalid", "намеренный сбой реестра")
+
+    monkeypatch.setattr(
+        extraction_jobs, "register_extracted_ruleset", fail_registration
+    )
+
+    assert run_extraction_job(extraction_id) == ""
+    assert calls == 1
+    row = _job_row(database_url, extraction_id)
+    assert row["status"] == STATUS_FAILED
+    assert row["error_code"] == "ruleset_error"
+    assert row["error_message"] == error_message("ruleset_error")
+    assert row["rules_count"] == 0
+    assert row["ruleset_id"] is None
+    assert row["result_path"] is None
+    assert not (worker_env / "extractions" / extraction_id / "result.json").exists()
+
+    from extraction import runner
+
+    source_hash = guideline_text_hash(runner.parse_guidelines(source))
+    engine = _engine(database_url)
+    try:
+        with create_session_factory(engine)() as session:
+            assert (
+                session.scalar(
+                    select(Guideline).where(Guideline.text_hash == source_hash)
+                )
+                is None
+            )
+            counts_after = (
+                session.scalar(select(func.count(Guideline.id))),
+                session.scalar(select(func.count(RuleSet.id))),
+                session.scalar(select(func.count(Rule.id))),
+            )
+            assert counts_after == counts_before
+    finally:
+        engine.dispose()
 
 
 def test_unrecognized_guidelines_fail(database_url: str, worker_env: Path) -> None:

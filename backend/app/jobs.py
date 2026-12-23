@@ -329,7 +329,6 @@ def reset_for_rerun(session: Session, check_id: str) -> bool:
             report_path=None,
             annotated_path=None,
             parse_mode=None,
-            ruleset_id=None,
             attempts=0,
         )
         .execution_options(synchronize_session=False)

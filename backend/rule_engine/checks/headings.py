@@ -429,12 +429,46 @@ def _check_heading_format_rule(
                 expected_parts.append(CASE_LABELS[expected.case])
                 found_parts.append(FOUND_CASE_LABELS[found_case])
 
-        if expected.alignment is not None:
+        allowed_alignments: Optional[List[str]] = None
+        if (
+            expected.alignment_by_role is not None
+            and record.node.semantic_role in expected.alignment_by_role
+        ):
+            allowed_alignments = expected.alignment_by_role[
+                record.node.semantic_role
+            ]
+        elif expected.alignment_by_level is not None:
+            allowed_alignments = expected.alignment_by_level.get(record.node.level)
+        elif expected.alignment is not None:
+            allowed_alignments = [expected.alignment]
+        if allowed_alignments:
             actual_alignment = record.paragraph.effective_props.alignment
-            if actual_alignment != expected.alignment:
-                expected_values["alignment"] = expected.alignment
+            effective_alignment = actual_alignment
+            if (
+                actual_alignment == "right"
+                and "both" in allowed_alignments
+                and record.paragraph.effective_props.alignment_source
+                == "pdf_estimate"
+                and record.paragraph.pdf_total_lines_count == 1
+            ):
+                # В PDF однострочный заголовок с абзацным отступом, выключенный
+                # по ширине, упирается в правое поле и эвристикой помечается
+                # «right»; геометрия не позволяет отличить его от right, а
+                # допустимая ролью выключка «both» здесь равнозначна.
+                effective_alignment = "both"
+            if effective_alignment not in allowed_alignments:
+                expected_values["alignment"] = (
+                    allowed_alignments[0]
+                    if len(allowed_alignments) == 1
+                    else allowed_alignments
+                )
                 found_values["alignment"] = actual_alignment
-                expected_parts.append(ALIGNMENT_LABELS[expected.alignment])
+                expected_parts.append(
+                    " или ".join(
+                        ALIGNMENT_LABELS.get(value, value)
+                        for value in allowed_alignments
+                    )
+                )
                 found_parts.append(ALIGNMENT_LABELS.get(actual_alignment, "не задано"))
 
         if expected.underline != "any":

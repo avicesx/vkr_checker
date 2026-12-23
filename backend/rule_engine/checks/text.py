@@ -529,7 +529,10 @@ def _check_alignment_rule(
     if rule.target.scope == "captions":
         blocks = _paragraph_index(document)
         seen_blocks: Set[str] = set()
+        allowed_entity_types = set(rule.params.entity_types or ["figure", "table", "appendix"])
         for entity in _caption_entities(document, "any"):
+            if entity.entity_type not in allowed_entity_types:
+                continue
             if entity.caption_block_id in seen_blocks:
                 continue
             seen_blocks.add(entity.caption_block_id)
@@ -540,6 +543,27 @@ def _check_alignment_rule(
             measured.append(block)
     else:
         measured = _paragraph_targets(document, rule.target, contexts)
+
+    row_scope = rule.params.row_scope
+    if rule.target.scope == "table_cells" and row_scope != "all":
+        # Абзацы ячеек не знают своей строки: строим карту «абзац → шапка/данные»
+        # по TableBlock. Шапкой считаем строки с is_tbl_header или первую строку
+        # таблицы (row_idx=0): часть DOCX-генераторов не помечает её как header.
+        header_blocks: Set[str] = set()
+        data_blocks: Set[str] = set()
+        for block in document.blocks:
+            if getattr(block, "block_type", None) != "table":
+                continue
+            for row in block.rows:
+                is_header_row = bool(row.is_tbl_header or row.row_idx == 0)
+                for cell in row.cells:
+                    for cell_block in cell.blocks:
+                        if getattr(cell_block, "block_type", None) != "paragraph":
+                            continue
+                        target_set = header_blocks if is_header_row else data_blocks
+                        target_set.add(cell_block.block_id)
+        wanted = header_blocks if row_scope == "header" else data_blocks
+        measured = [paragraph for paragraph in measured if paragraph.block_id in wanted]
 
     violations: List[Violation] = []
     checked = 0
@@ -582,6 +606,8 @@ def _check_alignment_rule(
 
     details = {
         "scope": rule.target.scope,
+        "row_scope": row_scope,
+        "entity_types": rule.params.entity_types,
         "objects_considered": len(measured),
         "checked": checked,
         "skipped_unmeasured": unmeasured,

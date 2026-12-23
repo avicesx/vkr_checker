@@ -74,7 +74,7 @@ DOCUMENTS = {
 #: Базовый набор 5.3.0 совпадает с CLI ``--ruleset base``.
 EXPECTED_BASE = {
     "doc3": 648,
-    "bikchurkina": 306,
+    "bikchurkina": 308,
     "butakov": 311,
     # CLI на текущем коде даёт 39 (docs/RULESET_VERIFICATION.md: 39/39);
     # число 40 в старом плане устарело вместе с профилем Смолиной 122.
@@ -82,13 +82,14 @@ EXPECTED_BASE = {
     "martemyanova": 65,
 }
 
-#: Профиль УрГПУ 2.6.0 совпадает с CLI ``--ruleset urgpu``.
+#: Профиль УрГПУ 2.7.0 совпадает с CLI ``--ruleset urgpu`` после калибровки T5.
+#: Числа сверены с живым ``manual_test/annotate.py`` и пайплайном.
 EXPECTED_URGPU = {
-    "doc3": 804,
-    "bikchurkina": 479,
-    "butakov": 436,
-    "smolina": 123,
-    "martemyanova": 233,
+    "doc3": 491,
+    "bikchurkina": 261,
+    "butakov": 441,
+    "smolina": 120,
+    "martemyanova": 200,
 }
 
 BASE_RULESET_ID = "vkr-rule-engine-test"
@@ -141,7 +142,8 @@ def pipeline_db() -> tuple[Engine, object]:
             connection.execute(
                 text(
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :name AND pid <> pg_backend_pid()"
+                    "WHERE datname = :name AND pid <> pg_backend_pid() "
+                    "AND backend_type = 'client backend'"
                 ),
                 {"name": name},
             )
@@ -155,8 +157,13 @@ def _new_check(
     source: Path,
     *,
     thesis_pdf_path: Path | None = None,
+    ruleset_id: str | None = "base",
 ) -> str:
-    """Ставит в очередь проверку с файлом ``source``; методичка не используется."""
+    """Ставит в очередь проверку с файлом ``source``.
+
+    Прежние сценарии явно использовали базовые правила; ``ruleset_id=None``
+    оставлен для проверки отказа от молчаливого base.
+    """
     check_id = str(uuid4())
     now = datetime.now(timezone.utc)
     with session_factory.begin() as session:
@@ -173,6 +180,7 @@ def _new_check(
                 ),
                 guidelines_filename="metodichka.docx",
                 guidelines_path=str(storage_dir / "files" / "metodichka.docx"),
+                ruleset_id=ruleset_id,
             )
         )
     return check_id

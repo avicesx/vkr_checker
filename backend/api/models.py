@@ -25,6 +25,7 @@ class CheckResponse(BaseModel):
                     "status": "queued",
                     "status_label": "в очереди",
                     "created_at": "2026-11-06T07:00:00Z",
+                    "ruleset_id": "db-1",
                     "stage": None,
                     "attempts": 0,
                     "total_findings": 0,
@@ -108,6 +109,14 @@ class CheckResponse(BaseModel):
             "Можно ли повторить операцию: True для временных ошибок (таймаут, "
             "недоступность очереди или сервиса), False для ошибок в документе. "
             "Для незавершённых проверок — False."
+        ),
+    )
+    ruleset_id: str | None = Field(
+        default=None,
+        description=(
+            "Канонический идентификатор выбранного набора правил: db-<id> "
+            "для подтверждённой методички, base — только при явном выборе, "
+            "либо идентификатор профиля."
         ),
     )
     queued_at: datetime | None = Field(
@@ -276,3 +285,17 @@ class ErrorResponse(BaseModel):
     """описание ошибки, возвращаемой эндпоинтом"""
 
     detail: str = Field(description="Текстовое описание ошибки")
+    error_code: str | None = Field(
+        default=None,
+        description=(
+            "Машиночитаемый код ошибки выбора набора правил: ruleset_not_ready, "
+            "ruleset_not_found, ruleset_unknown, ruleset_invalid_selection и др."
+        ),
+    )
+    error_next_step: str | None = Field(
+        default=None, description="Что пользователю сделать дальше"
+    )
+    retryable: bool | None = Field(
+        default=None,
+        description="Можно ли повторить запрос без изменения входных данных",
+    )

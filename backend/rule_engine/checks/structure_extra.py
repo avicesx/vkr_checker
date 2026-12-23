@@ -22,7 +22,12 @@ from .builders import (
     _counted_assessment,
 )
 from .common import _safe_page_est
-from parser.core.schema import DocumentTreeNode, ParagraphBlock, ParsedDocxDocument
+from parser.core.schema import (
+    DocumentTreeNode,
+    ParagraphBlock,
+    ParsedDocxDocument,
+    TableBlock,
+)
 
 TITLE_FIELD_PATTERNS: Dict[str, str] = {
     "министерство": r"министерств",
@@ -34,7 +39,10 @@ TITLE_FIELD_PATTERNS: Dict[str, str] = {
     "автор": r"студент|выполнил|обучающ",
     "руководитель": r"руководител",
     "оценка": r"оценк",
-    "город": r"(?:^|\n)\s*(?:г\.\s*)?[А-ЯЁ][а-яё\-]{3,}\s*,?\s*(?:19|20)\d{2}\s*$",
+    "город": (
+        r"(?:^|\n)\s*(?:г\.\s*)?[А-ЯЁ][а-яё\-]{3,}[^\S\n]*,?"
+        r"[^\S\n]*(?:\n[^\S\n]*)?(?:19|20)\d{2}\s*$"
+    ),
     "год": r"\b(?:19|20)\d{2}\b",
 }
 """Признаки реквизитов титульного листа: ключ — термин методички, значение — выражение."""
@@ -359,11 +367,61 @@ def _title_page_paragraphs(
         block_ids.extend(child.direct_block_ids or [])
         stack.extend(child.children)
     wanted = set(block_ids)
-    return [
-        block
-        for block in document.blocks
-        if isinstance(block, ParagraphBlock) and block.block_id in wanted
-    ]
+    paragraphs: List[ParagraphBlock] = []
+    for block in document.blocks:
+        if block.block_id not in wanted:
+            continue
+        if isinstance(block, ParagraphBlock):
+            paragraphs.append(block)
+        elif isinstance(block, TableBlock):
+            # На титульных листах город и год часто свёрстаны таблицей-рамкой:
+            # её ячейки — такие же абзацы титульного листа.
+            for row in block.rows:
+                for cell in row.cells:
+                    paragraphs.extend(
+                        nested
+                        for nested in cell.blocks
+                        if isinstance(nested, ParagraphBlock)
+                    )
+    return paragraphs
+
+
+_UNLABELLED_TOPIC_STOP_RE = re.compile(
+    r"^(?:руковод|студент|нормоконтрол|исполнител|рецензент|зав\.|тема\b|на\s+тему)",
+    re.IGNORECASE,
+)
+
+
+def _find_unlabelled_topic(
+    paragraphs: List[ParagraphBlock],
+) -> Optional[ParagraphBlock]:
+    """Ищет название темы без подписи «Тема» сразу после вида работы.
+
+    На титульном листе УрФУ строка «ВЫПУСКНАЯ КВАЛИФИКАЦИОННАЯ РАБОТА»
+    стоит непосредственно перед названием темы, а слово «Тема» не пишется.
+    """
+    after_work_type = False
+    for paragraph in paragraphs:
+        text = (paragraph.text_visible or "").strip()
+        if not text:
+            continue
+        if after_work_type:
+            if (
+                8 <= len(text) <= 300
+                and not text.endswith(":")
+                and not _UNLABELLED_TOPIC_STOP_RE.match(text)
+                and re.search(r"[A-Za-zА-Яа-яЁё]", text)
+            ):
+                return paragraph
+            after_work_type = False
+        after_work_type = bool(
+            re.search(
+                r"выпускн\w*\s+квалификационн\w*\s+работ\w*|\bвкр\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
+    return None
 
 
 def _check_title_page_content_rule(
@@ -447,6 +505,13 @@ def _check_title_page_content_rule(
                 continue
             checked += 1
             match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+            if match is None and field_name == "тема":
+                topic_paragraph = _find_unlabelled_topic(paragraphs)
+                if topic_paragraph is not None:
+                    found.setdefault(field_name, []).append(
+                        _collapse_text((topic_paragraph.text_visible or "").strip())
+                    )
+                    continue
             if match:
                 found.setdefault(field_name, []).append(_collapse_text(match.group(0)))
                 continue

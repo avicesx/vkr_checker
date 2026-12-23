@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import tempfile
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,7 +13,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.database import create_database_engine, create_session_factory
@@ -20,6 +21,9 @@ from app.errors import (
     EXTRACTION_QUEUE_UNAVAILABLE_MESSAGE,
     QUEUE_UNAVAILABLE_CODE,
     QUEUE_UNAVAILABLE_MESSAGE,
+    error_message,
+    error_next_step,
+    error_retryable,
 )
 from app.logging_config import configure_logging
 
@@ -31,8 +35,16 @@ from .extraction_store import (
 )
 from .models import CheckResponse, ErrorResponse, ExtractionResponse
 from .storage import CheckNotFoundError, CheckNotReadyError, CheckStore
+from services.check_rulesets import (
+    AUTO_SELECTORS,
+    parse_upload_selector,
+    resolve_upload_ruleset,
+)
+from services.guideline_registry import RulesetRegistryError
+from services.rulesets import RulesetResolutionError
 
-MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
+MAX_FILE_SIZE_MIB = 100
+MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MIB * 1024 * 1024
 DOCX_REQUIRED_PARTS = {"[Content_Types].xml", "word/document.xml"}
 DOCX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -183,7 +195,7 @@ async def _read_limited(upload: UploadFile, field: str) -> bytes:
     if len(content) > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"Размер файла {field} превышает ограничение 20 МиБ",
+            detail=f"Размер файла {field} превышает ограничение {MAX_FILE_SIZE_MIB} МиБ",
         )
     if not content:
         raise HTTPException(
@@ -191,6 +203,48 @@ async def _read_limited(upload: UploadFile, field: str) -> bytes:
             detail=f"Файл {field} не должен быть пустым",
         )
     return content
+
+
+def _ruleset_error_response(code: str, technical: str | None = None) -> JSONResponse:
+    """Машиночитаемый отказ выбора набора правил (HTTP 422)."""
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": error_message(code),
+            "error_code": code,
+            "error_next_step": error_next_step(code),
+            "retryable": error_retryable(code),
+        },
+    )
+
+
+def _resolve_upload_selection(
+    session_factory: Any,
+    ruleset_id: str | None,
+    ruleset_mode: str | None,
+    guidelines_filename: str,
+    guidelines_content: bytes,
+) -> Any:
+    """Подбирает набор правил для загрузки; temp-файл нужен только auto-режиму."""
+    selector = parse_upload_selector(ruleset_id, ruleset_mode)
+    # На Windows парсер DOCX/PDF может ещё держать файл открытым до сборки
+    # мусора: очистка временного каталога не должна превращать явную ошибку
+    # выбора набора правил в 500.
+    with tempfile.TemporaryDirectory(
+        prefix="vkr-guideline-", ignore_cleanup_errors=True
+    ) as tmp:
+        guideline_path: Path | None = None
+        if selector.casefold() in AUTO_SELECTORS:
+            suffix = Path(guidelines_filename).suffix.lower()
+            guideline_path = Path(tmp) / f"guidelines{suffix}"
+            guideline_path.write_bytes(guidelines_content)
+        with session_factory() as session:
+            return resolve_upload_ruleset(
+                session,
+                ruleset_id,
+                ruleset_mode=ruleset_mode,
+                guideline_path=guideline_path,
+            )
 
 
 def create_app(
@@ -280,6 +334,7 @@ def create_app(
             allow_credentials=False,
             allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["Content-Disposition"],
         )
 
     application.include_router(admin_router, prefix="/api/v1/admin")
@@ -302,8 +357,18 @@ def create_app(
         summary="Загрузить ВКР и методичку и поставить проверку в очередь",
         responses={
             400: {"model": ErrorResponse, "description": "Пустой файл или несовместимый набор файлов"},
-            413: {"model": ErrorResponse, "description": "Размер файла превышает 20 МиБ"},
+            413: {
+                "model": ErrorResponse,
+                "description": f"Размер файла превышает {MAX_FILE_SIZE_MIB} МиБ",
+            },
             415: {"model": ErrorResponse, "description": "Неподдерживаемый или некорректный файл"},
+            422: {
+                "model": ErrorResponse,
+                "description": (
+                    "Нет подтверждённого набора правил для методички или "
+                    "некорректный селектор; молчаливого перехода на base нет"
+                ),
+            },
             503: {"model": ErrorResponse, "description": "Хранилище или очередь Redis недоступны"},
         },
     )
@@ -312,13 +377,19 @@ def create_app(
             UploadFile,
             File(
                 description=(
-                    "ВКР в формате DOCX, DOC, ODT или PDF; не более 20 МиБ"
+                    "ВКР в формате DOCX, DOC, ODT или PDF; "
+                    f"не более {MAX_FILE_SIZE_MIB} МиБ"
                 )
             ),
         ],
         guidelines: Annotated[
             UploadFile,
-            File(description="Методичка в формате DOCX или PDF; не более 20 МиБ"),
+            File(
+                description=(
+                    "Методичка в формате DOCX или PDF; "
+                    f"не более {MAX_FILE_SIZE_MIB} МиБ"
+                )
+            ),
         ],
         thesis_pdf: Annotated[
             UploadFile | None,
@@ -329,7 +400,27 @@ def create_app(
                 )
             ),
         ] = None,
-    ) -> CheckResponse:
+        ruleset_id: Annotated[
+            str | None,
+            Form(
+                description=(
+                    "Явный выбор набора правил: base — только явно базовые "
+                    "правила, db-<id> — подтверждённый набор из реестра, имя "
+                    "профиля или auto. Пустое значение подбирает набор по "
+                    "методичке и не откатывается на base."
+                )
+            ),
+        ] = None,
+        ruleset_mode: Annotated[
+            str | None,
+            Form(
+                description=(
+                    "Режим выбора: base (явные базовые правила), auto "
+                    "(подбор по методичке), profile. Можно не указывать."
+                )
+            ),
+        ] = None,
+    ) -> CheckResponse | JSONResponse:
         """сохраняет файлы и ставит новую проверку в очередь со статусом queued"""
         thesis_content = await _read_limited(thesis, "thesis")
         thesis_filename = _validate_thesis(thesis.filename, thesis_content)
@@ -360,6 +451,23 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Хранилище базы данных не настроено",
             )
+        session_factory = getattr(application.state, "session_factory", None)
+        if session_factory is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        try:
+            selected = await run_in_threadpool(
+                _resolve_upload_selection,
+                session_factory,
+                ruleset_id,
+                ruleset_mode,
+                guidelines_filename,
+                guidelines_content,
+            )
+        except (RulesetRegistryError, RulesetResolutionError) as exc:
+            return _ruleset_error_response(exc.code, str(exc))
         check = await run_in_threadpool(
             store.create_check,
             thesis_filename,
@@ -368,6 +476,7 @@ def create_app(
             guidelines_content,
             thesis_pdf_filename,
             thesis_pdf_content,
+            ruleset_id=selected.selector,
         )
         # Строка уже в queued: если Redis недоступен, помечаем её failed,
         # чтобы проверка не осталась навсегда «в очереди», и отвечаем 503.
@@ -398,7 +507,10 @@ def create_app(
         summary="Загрузить методичку и поставить извлечение правил в очередь",
         responses={
             400: {"model": ErrorResponse, "description": "Файл пуст"},
-            413: {"model": ErrorResponse, "description": "Размер файла превышает 20 МиБ"},
+            413: {
+                "model": ErrorResponse,
+                "description": f"Размер файла превышает {MAX_FILE_SIZE_MIB} МиБ",
+            },
             415: {"model": ErrorResponse, "description": "Неподдерживаемый или некорректный файл"},
             503: {"model": ErrorResponse, "description": "Хранилище или очередь Redis недоступны"},
         },
@@ -406,7 +518,12 @@ def create_app(
     async def create_extraction(
         guidelines: Annotated[
             UploadFile,
-            File(description="Методичка в формате DOCX или PDF; не более 20 МиБ"),
+            File(
+                description=(
+                    "Методичка в формате DOCX или PDF; "
+                    f"не более {MAX_FILE_SIZE_MIB} МиБ"
+                )
+            ),
         ],
         model: Annotated[
             str | None,
@@ -636,6 +753,59 @@ def create_app(
         return Response(
             content=content,
             media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": _attachment_header(filename),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @application.get(
+        "/api/v1/checks/{check_id}/report.pdf",
+        response_class=Response,
+        response_model=None,
+        tags=["Проверки"],
+        summary="Скачать пользовательский PDF-отчёт",
+        responses={
+            200: {
+                "description": "PDF-отчёт с проверенными требованиями и замечаниями",
+                "content": {
+                    PDF_MEDIA_TYPE: {
+                        "schema": {"type": "string", "format": "binary"},
+                    }
+                },
+            },
+            404: {"model": ErrorResponse, "description": "Проверка не найдена"},
+            409: {"model": ErrorResponse, "description": "Результат проверки ещё не готов"},
+            503: {"model": ErrorResponse, "description": "Хранилище базы данных не настроено"},
+        },
+    )
+    async def download_report_pdf(check_id: UUID) -> Response:
+        """отдаёт пользовательский отчёт <stem>_report.pdf"""
+        if store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Хранилище базы данных не настроено",
+            )
+        try:
+            content = await run_in_threadpool(store.read_report_pdf, str(check_id))
+            if content is None:
+                raise CheckNotReadyError("Пользовательский PDF-отчёт недоступен")
+            filename = await run_in_threadpool(
+                store.report_pdf_download_name, str(check_id)
+            )
+        except CheckNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Проверка не найдена",
+            ) from exc
+        except CheckNotReadyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Результат проверки ещё не готов",
+            ) from exc
+        return Response(
+            content=content,
+            media_type=PDF_MEDIA_TYPE,
             headers={
                 "Content-Disposition": _attachment_header(filename),
                 "Cache-Control": "no-store",

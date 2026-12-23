@@ -522,7 +522,7 @@ def test_profile_warns_when_paragraph_starts_new_page() -> None:
     document = _make_document(
         blocks=[
             _body("p_1", page_start=2, page_end=2),
-            _heading("h_1", level=2, page_start=3, page_end=3),
+            _heading("h_1", level=2, page_start=3, page_end=3, page_break_before=True),
         ],
         nodes=[_node("h_1", level=2, role="sub_section", page_start=3, page_end=3)],
         total_pages=8,
@@ -537,6 +537,24 @@ def test_profile_warns_when_paragraph_starts_new_page() -> None:
     assert violation.message == "Параграф начинается с новой страницы, хотя не должен"
     assert violation.expected_text == "параграф не должен начинаться с новой страницы"
     assert violation.found["start_page"] == 3
+
+
+def test_profile_does_not_warn_on_estimated_page_transfer() -> None:
+    """Оценка переноса абзаца на следующую страницу не равна явному разрыву."""
+    rule = load_profile_ruleset("urgpu").get_rule("heading_page_break_subsection")
+    engine = RuleEngine(RuleSet(ruleset_id="test-subsection-break", ruleset_version="1.0.0", rules=[rule]))
+    document = _make_document(
+        blocks=[
+            _body("p_1", page_start=2, page_end=2),
+            _heading("h_1", level=2, page_start=3, page_end=3),
+        ],
+        nodes=[_node("h_1", level=2, role="sub_section", page_start=3, page_end=3)],
+        total_pages=8,
+    )
+
+    report = engine.check(document)
+
+    assert report.violations == []
 
 
 # ---------------------------------------------------------------- шрифт заголовков

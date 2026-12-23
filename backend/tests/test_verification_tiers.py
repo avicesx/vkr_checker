@@ -104,10 +104,11 @@ def _assessment(report, rule_id: str):
 # ---------------------------------------------------------------------------
 
 
-def test_urgpu_profile_has_68_rules_and_table_covers_all() -> None:
+def test_urgpu_profile_has_67_rules_and_table_covers_all() -> None:
     urgpu = load_profile_ruleset("urgpu")
-    assert len(urgpu.rules) == 68
-    assert len(_known_rule_ids()) == 68
+    assert len(urgpu.rules) == 67
+    # alignment_table_cells намеренно отключено в профиле как непроверяемое по методичке.
+    assert {rule.rule_id for rule in urgpu.rules} <= _known_rule_ids()
 
     for rule in urgpu.rules:
         for mode in PARSE_MODES:

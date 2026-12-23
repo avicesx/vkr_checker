@@ -951,3 +951,72 @@ def test_scope_labels_cover_new_areas() -> None:
     """Новые области имеют русские названия для сообщений об ошибках набора."""
     assert SCOPE_LABELS["bibliography"] == "список литературы"
     assert SCOPE_LABELS["captions"] == "подписи рисунков и таблиц"
+
+
+# ---------------------------------------------------------------------
+# Выравнивание в caption_format (калибровка МПГУ, #52)
+# ---------------------------------------------------------------------
+
+
+def test_caption_format_alignment_is_checked_on_table_caption() -> None:
+    """Заголовок таблицы «по центру» (МПГУ, #52) ловится в caption_format.
+
+    Регрессия пропуска: без проверки alignment заголовки таблиц не проверялись
+    ни одним правилом профиля МПГУ, и левые заголовки трёх работ считались
+    соответствующими. Alignment проверяется по абзацу подписи.
+    """
+    blocks = [
+        _paragraph("cap_t1", "Таблица 1 – План работ", alignment="left"),
+        _paragraph("cap_t2", "Таблица 2 – Сроки", alignment="center"),
+    ]
+    tables = [
+        _caption(
+            "tbl_001",
+            "table",
+            "1",
+            prefix="Таблица",
+            caption_block_id="cap_t1",
+            title="План работ",
+        ),
+        _caption(
+            "tbl_002",
+            "table",
+            "2",
+            prefix="Таблица",
+            caption_block_id="cap_t2",
+            title="Сроки",
+        ),
+    ]
+    rule = _format_rule({"entity_type": "table", "alignment": "center"})
+
+    report = _engine(rule).check(_document(blocks=blocks, tables=tables))
+
+    assert report.summary.violations_total == 1
+    violation = report.violations[0]
+    assert violation.violation_id == "caption_format:tbl_001"
+    assert violation.expected["alignment"] == "center"
+    assert violation.found["alignment"] == "left"
+    assert "по центру" in violation.expected_text
+    assert "по левому краю" in violation.found_text
+
+
+def test_caption_format_alignment_skips_caption_without_block() -> None:
+    """Абзац подписи не найден — выравнивание не измерено, а не нарушение."""
+    tables = [
+        _caption(
+            "tbl_001",
+            "table",
+            "1",
+            prefix="Таблица",
+            caption_block_id="cap_missing",
+            title="План работ",
+        )
+    ]
+    rule = _format_rule({"entity_type": "table", "alignment": "center"})
+
+    report = _engine(rule).check(_document(tables=tables))
+
+    assert report.summary.violations_total == 0
+    assert report.summary.not_assessed_total == 1
+    assessment = report.not_assessed[0]
+    assert assessment.details["skipped_alignment"] == 1
